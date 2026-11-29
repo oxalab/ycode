@@ -7,6 +7,7 @@ package extensions
 // exec-package pattern — no shell, matching execCommand's shell:false spawn).
 
 import (
+	"context"
 	"errors"
 	"os"
 	"path/filepath"
@@ -67,7 +68,7 @@ func execHelperCmd(t *testing.T, extraArgs ...string) (string, []string) {
 func TestExecCommandStdoutAndCode(t *testing.T) {
 	exe, args := execHelperCmd(t, "a1", "a2")
 	t.Setenv("YCODE_EXEC_MODE", "echo")
-	res := execCommand(exe, args, "", 0)
+	res := execCommand(exe, args, "", 0, nil)
 	if res.Code != 0 {
 		t.Errorf("code = %d, want 0", res.Code)
 	}
@@ -85,7 +86,7 @@ func TestExecCommandStdoutAndCode(t *testing.T) {
 func TestExecCommandExitCode(t *testing.T) {
 	exe, args := execHelperCmd(t)
 	t.Setenv("YCODE_EXEC_MODE", "exit3")
-	res := execCommand(exe, args, "", 0)
+	res := execCommand(exe, args, "", 0, nil)
 	if res.Code != 3 {
 		t.Errorf("code = %d, want 3 (non-zero exits resolve, never reject)", res.Code)
 	}
@@ -97,7 +98,7 @@ func TestExecCommandExitCode(t *testing.T) {
 func TestExecCommandStderr(t *testing.T) {
 	exe, args := execHelperCmd(t)
 	t.Setenv("YCODE_EXEC_MODE", "stderr")
-	res := execCommand(exe, args, "", 0)
+	res := execCommand(exe, args, "", 0, nil)
 	if res.Stderr != "to-stderr" {
 		t.Errorf("stderr = %q, want 'to-stderr'", res.Stderr)
 	}
@@ -109,7 +110,7 @@ func TestExecCommandStderr(t *testing.T) {
 // TS exec.ts:99-105 — the catch swallows spawn failures: code 1, empty
 // output, killed false. The error text must NOT leak into stderr.
 func TestExecCommandSpawnFailure(t *testing.T) {
-	res := execCommand("ycode-no-such-binary-f2", nil, "", 0)
+	res := execCommand("ycode-no-such-binary-f2", nil, "", 0, nil)
 	if res.Code != 1 {
 		t.Errorf("code = %d, want 1 (TS resolves the catch path)", res.Code)
 	}
@@ -125,7 +126,7 @@ func TestExecCommandTimeout(t *testing.T) {
 	exe, args := execHelperCmd(t)
 	t.Setenv("YCODE_EXEC_MODE", "slow")
 	start := time.Now()
-	res := execCommand(exe, args, "", 150)
+	res := execCommand(exe, args, "", 150, nil)
 	elapsed := time.Since(start)
 	if !res.Killed {
 		t.Error("killed = false after a timeout kill (the sole TS indicator)")
@@ -141,9 +142,50 @@ func TestExecCommandCwd(t *testing.T) {
 	dir := t.TempDir()
 	exe, args := execHelperCmd(t)
 	t.Setenv("YCODE_EXEC_MODE", "cwdcheck")
-	res := execCommand(exe, args, dir, 0)
+	res := execCommand(exe, args, dir, 0, nil)
 	if filepath.Clean(res.Stdout) != filepath.Clean(dir) {
 		t.Errorf("child cwd = %q, want %q", res.Stdout, dir)
+	}
+}
+
+// F4: a mid-run cancellation funnels into the same killProcess as the timeout
+// (TS exec.ts:78-81 listens on signal and kills). The child sleeps 30s; the
+// abort at ~150ms must end the run well before that, with killed:true (the
+// sole TS indicator — the same one the timeout path sets).
+func TestExecCommandAbortKillsMidRun(t *testing.T) {
+	exe, args := execHelperCmd(t)
+	t.Setenv("YCODE_EXEC_MODE", "slow")
+	ctx, cancel := context.WithCancel(context.Background())
+	go func() {
+		time.Sleep(150 * time.Millisecond)
+		cancel()
+	}()
+	start := time.Now()
+	res := execCommand(exe, args, "", 0, ctx)
+	elapsed := time.Since(start)
+	if !res.Killed {
+		t.Error("killed = false after an abort kill (the sole TS indicator)")
+	}
+	if elapsed > 10*time.Second {
+		t.Errorf("abort kill took %v — the process was not killed", elapsed)
+	}
+}
+
+// F4: an already-cancelled ctx short-circuits before any spawn — {code:0,
+// killed:true} with empty output (the TS exec.ts:66-68 observable).
+func TestExecCommandPreAbortedNoSpawn(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	start := time.Now()
+	res := execCommand("ycode-no-such-binary-f4", nil, "", 0, ctx)
+	if time.Since(start) > time.Second {
+		t.Error("pre-aborted exec took over 1s — it did not short-circuit")
+	}
+	if res.Code != 0 || !res.Killed {
+		t.Errorf("res = %+v, want {code:0, killed:true}", res)
+	}
+	if res.Stdout != "" || res.Stderr != "" {
+		t.Errorf("stdout/stderr = %q/%q, want empty", res.Stdout, res.Stderr)
 	}
 }
 
@@ -154,7 +196,7 @@ func TestExecCommandDrainsStreams(t *testing.T) {
 	exe, args := execHelperCmd(t)
 	t.Setenv("YCODE_EXEC_MODE", "echo")
 	start := time.Now()
-	res := execCommand(exe, args, "", 0)
+	res := execCommand(exe, args, "", 0, nil)
 	if time.Since(start) > 5*time.Second {
 		t.Errorf("result assembly took %v — the stream pumps did not finish", time.Since(start))
 	}

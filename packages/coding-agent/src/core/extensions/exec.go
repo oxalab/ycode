@@ -21,6 +21,7 @@ package extensions
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"io"
 	"os/exec"
@@ -48,7 +49,16 @@ const execStdioGraceMs = 100 * time.Millisecond
 
 // execCommand runs command with args (no shell) and collects the result. It
 // never returns an error — TS's execCommand resolves even on spawn failure.
-func execCommand(command string, args []string, cwd string, timeoutMs int64) execResult {
+// abortCtx (nil = no abort source) is TS options.signal: an already-cancelled
+// ctx short-circuits before any spawn, and a mid-run cancellation funnels
+// into the same killProcess as the timeout (TS exec.ts:73-81 — one kill path,
+// killed:true the sole indicator for either).
+func execCommand(command string, args []string, cwd string, timeoutMs int64, abortCtx context.Context) execResult {
+	// TS exec.ts:66-68 — an already-aborted signal resolves {code:0,
+	// killed:true} with no run (the spawn-then-instant-SIGTERM observable).
+	if abortCtx != nil && abortCtx.Err() != nil {
+		return execResult{Code: 0, Killed: true}
+	}
 	cmd := exec.Command(command, args...) // no shell — TS spawn(..., shell: false)
 	if cwd != "" {
 		cmd.Dir = cwd
@@ -87,6 +97,21 @@ func execCommand(command string, args []string, cwd string, timeoutMs int64) exe
 	var timer *time.Timer
 	if timeoutMs > 0 {
 		timer = time.AfterFunc(time.Duration(timeoutMs)*time.Millisecond, killProcess)
+	}
+
+	// TS listens on signal for the abort kill (exec.ts:78-81). A ctx Done
+	// cannot be a Go timer callback, so a small watcher selects Done vs
+	// abortDone (closed at function exit — bounded by the 100ms grace).
+	if abortCtx != nil {
+		abortDone := make(chan struct{})
+		defer close(abortDone)
+		go func() {
+			select {
+			case <-abortCtx.Done():
+				killProcess()
+			case <-abortDone:
+			}
+		}()
 	}
 
 	var stdoutBuf, stderrBuf bytes.Buffer

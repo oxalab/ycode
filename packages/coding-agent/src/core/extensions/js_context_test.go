@@ -5,6 +5,7 @@ package extensions
 
 import (
 	"context"
+	"strings"
 	"testing"
 	"time"
 
@@ -139,6 +140,200 @@ func TestBuildJSContextRendersSignalAndGetters(t *testing.T) {
 	}
 	// Ownership note: the object was NOT handed to a bridge method here, so the
 	// test frees it itself (raw Free under safeCall).
+}
+
+// --- F4: the live AbortSignal facade ---
+
+// stashGlobalValue transfers a Go-owned qjs value onto globalThis (the set
+// consumes the ref — the caller must not Free it afterward).
+func stashGlobalValue(t *testing.T, jrt *JSRuntime, name string, v *qjs.Value) {
+	t.Helper()
+	jrt.mu.Lock()
+	err := jrt.safeCall(func() error { setPropertyNoLeak(jrt.ctx.Global(), name, v); return nil })
+	jrt.mu.Unlock()
+	if err != nil {
+		t.Fatalf("stash %s: %v", name, err)
+	}
+}
+
+// F4: the live facade — aborted reads ctx.Err() at EVERY access, not at
+// build time. The same facade object reads false before cancellation and
+// true after (the story-42 snapshot was frozen at build).
+func TestBuildJSSignalLiveAborted(t *testing.T) {
+	jrt, err := NewJSRuntime()
+	if err != nil {
+		t.Fatalf("NewJSRuntime: %v", err)
+	}
+	t.Cleanup(func() { jrt.Close() })
+
+	sig, cancel := context.WithCancel(context.Background())
+	jsCtx, err := BuildJSContext(jrt, map[string]any{"cwd": "/proj", "signal": sig})
+	if err != nil {
+		t.Fatalf("BuildJSContext: %v", err)
+	}
+	sigObj := jsCtx.GetPropertyStr("signal")
+	if sigObj == nil {
+		t.Fatal("signal missing")
+	}
+	if v := sigObj.GetPropertyStr("aborted"); v == nil || v.Bool() {
+		t.Errorf("signal.aborted = %v, want false before cancellation", v)
+	}
+	cancel()
+	if v := sigObj.GetPropertyStr("aborted"); v == nil || !v.Bool() {
+		t.Errorf("signal.aborted = %v, want true after cancellation (live read)", v)
+	}
+}
+
+// F4: the facade shape — real functions for add/removeEventListener, the
+// __piSignalId marker that must survive a JSON round-trip (pi.exec's
+// live-abort path; function props would be dropped), and a nil signal
+// omitted (TS undefined when the agent is not streaming).
+func TestBuildJSSignalShape(t *testing.T) {
+	jrt, err := NewJSRuntime()
+	if err != nil {
+		t.Fatalf("NewJSRuntime: %v", err)
+	}
+	t.Cleanup(func() { jrt.Close() })
+
+	live, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	jsCtx, err := BuildJSContext(jrt, map[string]any{"cwd": "/proj", "signal": live})
+	if err != nil {
+		t.Fatalf("BuildJSContext: %v", err)
+	}
+	sigObj := jsCtx.GetPropertyStr("signal")
+	if sigObj == nil {
+		t.Fatal("signal missing")
+	}
+	if ae := sigObj.GetPropertyStr("addEventListener"); ae == nil || !ae.IsFunction() {
+		t.Errorf("addEventListener = %v, want function", ae)
+	}
+	if re := sigObj.GetPropertyStr("removeEventListener"); re == nil || !re.IsFunction() {
+		t.Errorf("removeEventListener = %v, want function", re)
+	}
+	if id := sigObj.GetPropertyStr("__piSignalId"); id == nil || !id.IsNumber() {
+		t.Errorf("__piSignalId = %v, want a number", id)
+	}
+	// JSON round-trip: the marker survives AND the getter is read (the
+	// snapshot fallback in pi.exec stays live), while the listener methods
+	// drop (function props) exactly like TS's prototype methods.
+	s, err := sigObj.JSONStringify()
+	if err != nil {
+		t.Fatalf("JSONStringify: %v", err)
+	}
+	if !strings.Contains(s, `"__piSignalId"`) {
+		t.Errorf("JSONStringify(signal) = %q — the marker must survive", s)
+	}
+	if !strings.Contains(s, `"aborted":false`) {
+		t.Errorf("JSONStringify(signal) = %q — the aborted getter must be read", s)
+	}
+	if strings.Contains(s, "addEventListener") {
+		t.Errorf("JSONStringify(signal) = %q — listener methods should drop like functions", s)
+	}
+
+	// A nil signal stays omitted (TS undefined when idle).
+	noSigCtx, err := BuildJSContext(jrt, map[string]any{"cwd": "/proj"})
+	if err != nil {
+		t.Fatalf("BuildJSContext (no signal): %v", err)
+	}
+	if noSigCtx.HasProperty("signal") {
+		t.Error("signal property present for a ctx map without one (want TS-undefined omitted)")
+	}
+}
+
+// F4 regression (roadmap): the JSON path keeps dropping signal entirely —
+// ScrubRunnerCtx passes primitives only, so the live facade never crosses a
+// JSON bridge.
+func TestScrubRunnerCtxDropsSignal(t *testing.T) {
+	sig, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	out := ScrubRunnerCtx(map[string]any{"cwd": "/x", "signal": sig})
+	if _, present := out["signal"]; present {
+		t.Error("signal (context.Context) should have been dropped on the JSON path")
+	}
+}
+
+// F4 end-to-end: a listener registered through the ctx facade fires when the
+// run aborts (the Go watcher's fresh-Eval fire — the completeAction shape).
+// A listener added after the fire does NOT fire (Node semantics: no
+// retroactive dispatch for an already-aborted signal).
+func TestSignalListenerFiresOnAbort(t *testing.T) {
+	jrt, err := NewJSRuntime()
+	if err != nil {
+		t.Fatalf("NewJSRuntime: %v", err)
+	}
+	t.Cleanup(func() { jrt.Close() })
+
+	sig, cancel := context.WithCancel(context.Background())
+	jsCtx, err := BuildJSContext(jrt, map[string]any{"cwd": "/proj", "signal": sig})
+	if err != nil {
+		t.Fatalf("BuildJSContext: %v", err)
+	}
+	stashGlobalValue(t, jrt, "__t_ctx", jsCtx)
+
+	evalJS(t, jrt, "listen.js", `globalThis.__t_ctx.signal.addEventListener("abort", function () { globalThis.__t_fired = (globalThis.__t_fired|0) + 1; }); "setup";`)
+	cancel() // the abort the listener waits for
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		if evalString(t, jrt, `String(globalThis.__t_fired|0)`) == "1" {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("abort listener did not fire within 2s")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	// After the fire the watcher is gone and the signal is aborted: a new
+	// listener must stay silent.
+	evalJS(t, jrt, "late.js", `globalThis.__t_ctx.signal.addEventListener("abort", function () { globalThis.__t_late = true; }); "setup";`)
+	time.Sleep(100 * time.Millisecond)
+	if got := evalString(t, jrt, `String(globalThis.__t_late === true)`); got == "true" {
+		t.Error("a listener added after the abort fired retroactively (Node does not)")
+	}
+}
+
+// F4: once-removal — after the abort fire, a manual re-invocation of the
+// fire path calls only the non-once listener (the once listener was spliced
+// before its call). Node never re-dispatches abort; the manual re-fire pins
+// the registry mechanics the watcher relies on.
+func TestSignalListenerOnceSemantics(t *testing.T) {
+	jrt, err := NewJSRuntime()
+	if err != nil {
+		t.Fatalf("NewJSRuntime: %v", err)
+	}
+	t.Cleanup(func() { jrt.Close() })
+
+	sig, cancel := context.WithCancel(context.Background())
+	jsCtx, err := BuildJSContext(jrt, map[string]any{"cwd": "/proj", "signal": sig})
+	if err != nil {
+		t.Fatalf("BuildJSContext: %v", err)
+	}
+	stashGlobalValue(t, jrt, "__t_ctx", jsCtx)
+
+	evalJS(t, jrt, "once.js", `globalThis.__t_once = 0; globalThis.__t_norm = 0;
+globalThis.__t_ctx.signal.addEventListener("abort", function () { globalThis.__t_once++; }, { once: true });
+globalThis.__t_ctx.signal.addEventListener("abort", function () { globalThis.__t_norm++; });
+"setup";`)
+	cancel() // the abort both listeners wait for
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		if evalString(t, jrt, `String(globalThis.__t_norm|0)`) == "1" && evalString(t, jrt, `String(globalThis.__t_once|0)`) == "1" {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("listeners did not fire (once=%s norm=%s)",
+				evalString(t, jrt, `String(globalThis.__t_once|0)`), evalString(t, jrt, `String(globalThis.__t_norm|0)`))
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	evalJS(t, jrt, "refire.js", `globalThis.__piFireSignal(globalThis.__t_ctx.signal.__piSignalId); "setup";`)
+	if got := evalString(t, jrt, `String(globalThis.__t_once|0)`); got != "1" {
+		t.Errorf("once listener called %s times after re-fire, want 1 (spliced)", got)
+	}
+	if got := evalString(t, jrt, `String(globalThis.__t_norm|0)`); got != "2" {
+		t.Errorf("persistent listener called %s times after re-fire, want 2", got)
+	}
 }
 
 // F1: the event-path ctx renders abort/compact/shutdown as callable

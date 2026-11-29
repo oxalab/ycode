@@ -10,7 +10,7 @@ before code, hand-verify the TS reference at source, mutation-verify every fix (
 
 The order below is the recommended queue — dependency-driven, not priority-ranked. Any item can
 jump ahead if its capability is needed sooner. **Status: F1 ✅ RESOLVED 2026-11-25; F2 ✅
-RESOLVED 2026-11-27; F4, F3 pending.**
+RESOLVED 2026-11-27; F4 ✅ RESOLVED 2026-11-28; F3 pending.**
 
 ---
 
@@ -157,25 +157,86 @@ examples all `await`); Windows kill is TerminateProcess direct-child (TS-faithfu
 is bash-tool-only); `runtime.assertActive` staleness guard not ported (Go has no extension
 unload); the 5s SIGKILL escalation skipped (dead code in TS).
 
-## F4 — Live AbortSignal (polish; after F1)
+## F4 — Live AbortSignal — ✅ RESOLVED (2026-11-28)
 
-**Goal**: `ctx.signal` graduates from the story-42 `{aborted}` snapshot to the TS AbortSignal
-shape: live `aborted` reads (accessor, not a copied bool), `addEventListener("abort", fn)`,
-mid-execute polling.
+**Ground truth (hand-verified at source — two sketch corrections)**: TS ctx.signal is
+`AbortSignal | undefined` — **undefined when the agent is not streaming** (types.ts:313-314;
+`Agent.signal` = `activeRun?.abortController.signal`, agent.ts:290-292). A fresh AbortController
+per run (agent.ts:452); `Agent.abort()` calls `abortController.abort()` (:297); the controller
+is **NOT aborted on natural completion** — it is just discarded, so `signal.aborted` stays false
+after a natural end (a fact the sketch missed and the design depends on: Go's runWithLifecycle
+likewise never cancels the run ctx on natural completion — agent.go:652-660 — so
+`ctx.Err() != nil` is exactly `signal.aborted`). ctx.signal re-resolves at every access
+(runner.ts:605-608). The listener pattern is real and used in the reference examples — but on
+the **tool-execute arg-3 signal**, not ctx.signal (`signal?.addEventListener("abort", onAbort,
+{once:true})` + `removeEventListener` cleanup, ssh.ts:102/sandbox:182/subagent:379; the callback
+arg is never read), and the primary documented ctx.signal use is pass-through to abort-aware
+ops (`pi.exec(..., {signal})`, docs extensions.md:748, 1743). No `signal.reason` /
+`throwIfAborted` usage anywhere in the extension docs/examples. The Go agent loop passes the
+SAME ctx value to tool execute (`executePreparedToolCall(prep, signal)` ← `RunAgentLoop
+(signal=runCtx)`) — ctx.signal and the tool arg-3 signal share one abort source, exactly like
+TS's single signal object.
 
-**Scope sketch**: `signal.aborted` as a getter is easy — a `SetFunc` calls into Go
-synchronously on each access (the `ui.notify` pattern). The listener is the hard part: firing
-a JS callback from a goroutine crashes the non-reentrant runtime — F1's dispatcher machinery
-exists for exactly this, and F2 added a second proven path (goroutine + delayed
-`this.Promise().Resolve` on an async-proxy promise, probe-verified 2026-11-27) — note the
-async proxy can only be created in the bootstrap/handler-time windows, never in the
-BuildJSAPI→factory window (see F2's install-shape law).
+**Design driver (why a SetFunc facade was impossible)**: a SetFunc-backed `aborted` would be a
+METHOD, breaking `if (signal.aborted)` truthiness, and function props are dropped by
+JSON.stringify — which would silently break pi.exec's pre-abort check; and Go has no JS-value
+identity API for removeEventListener matching. So the facade is built by a small JS shim eval
+at ctx-build time (the proven `__piMakeAction`/actionShim pattern — handler-time window): a
+real ES getter for `aborted`, JS-native identity matching + once + splice, and a plain
+`__piSignalId` number prop as the Go-side marker (survives JSON: getters are read by
+JSON.stringify, so the facade stringifies `{aborted:<live bool>, __piSignalId:N}` — the
+snapshot fallback in pi.exec stays live too).
 
-**Tests**: aborted accessor reflects cancellation mid-execute; listener fires (or the
-documented poll-based equivalent); regression: the `{aborted}` snapshot path stays for JSON
-bridges (`ScrubRunnerCtx`).
+**Implementation**:
+- *js_runtime.go*: `jsSignalState` registry — one abort state per run ctx, keyed by the ctx
+  VALUE so ctx.signal and the tool arg-3 facade share one state (TS same-object parity);
+  entries tiny, never pruned (one per run with a signal-bearing ctx build — same magnitude as
+  the F1 holder pins, documented negligible). `__piSignalAborted`/`__piSignalWatch` SetFuncs
+  (the `__piSubmitAction` contract: never block, no qjs beyond arg reads); a THIRD bootstrap
+  eval ("signal.js", the shims.js/actions.js precedent — safe post-leak-fix) installs
+  `__piMakeSignal(id)` + `__piSignalListeners` + `__piFireSignal(id)` (Node dispatch semantics:
+  per-listener try/catch, once-spliced before its call). The watcher goroutine (armed once per
+  state, `sync.Once`) selects ctx.Done vs j.quit and fires via `globalThis.__piFireSignal(id);
+  "fired";` from a fresh Eval entry — the completeAction shape verbatim. If the signal is
+  ALREADY aborted at registration, no watcher starts (Node fires no retroactive abort events).
+- *js_context.go*: the story-42 `{aborted}` snapshot render → `buildJSSignal(sig)` (actionShim
+  template: register state → lock j.mu → Eval `__piMakeSignal(id)` → return consumed value).
+  Nil ctx → property omitted (TS undefined when idle — was already correct).
+- *js_api.go*: pi.exec resolves `om["signal"]["__piSignalId"]` → live pre-abort read + the
+  abort ctx passed into execCommand (plain `{aborted}` maps keep the snapshot fallback); the
+  tool bridge renders arg 3 as the live facade from the runner ctx map's signal ctx (no run
+  signal → the old `{aborted}` JSON snapshot — unit tests calling Definition.Execute directly
+  keep working). `CallToolExecuteWithJSCtx` accepts `*qjs.Value` → stashed on
+  `globalThis.__jscall_signal` + inline reference in the flat 5-array (the `__jscall_ctx`
+  mechanism verbatim; both consumed-ref ownership).
+- *exec.go*: `execCommand(..., abortCtx context.Context)` — entry pre-check (already-cancelled
+  → `{code:0, killed:true}` no spawn, the TS exec.ts:66-68 observable) + an abort-watch
+  goroutine funnelling ctx.Done into the SAME killProcess as the timeout (exec.ts:78-81;
+  killed:true is the sole indicator for either).
 
-**Risk**: medium, mostly shared with F1's design work.
+**Tests**: exec pins (mid-run abort kill fast + killed:true; pre-abort short-circuit no-spawn);
+facade pins (aborted live across cancel on the SAME object; add/removeEventListener functions;
+`__piSignalId` survives JSON while listener methods drop — like TS's prototype methods);
+end-to-end listener fire through the watcher with a post-fire listener staying silent (Node
+no-retro-dispatch); once-removal pinned via a manual `__piFireSignal` re-invocation;
+pi.exec id-path pre-abort + mid-run abort kill (eval on its own goroutine — only the id path
+can kill mid-run); tool arg-3 facade shape + the shared-state pin (arg-3 `__piSignalId` ===
+ctx.signal's); ScrubRunnerCtx still drops signal (roadmap regression).
+
+**Mutations: 8/8 detected** — aborted getter const-false; `__piMakeSignal` eval dropped;
+watcher spawn no-op'd; fire eval skipped; once-splice dropped (manual re-fire); exec id-path
+dropped (mid-run kill dies); execCommand abort-watch goroutine dropped; pre-abort check
+dropped. Build + vet + full suite + `-count=3` green.
+
+**Residuals (documented)**: listener-fire latency = the next runtime entry (~immediate when
+idle, after the current eval when parked — TS dispatches synchronously on abort); no
+`reason`/`throwIfAborted` (no reference usage in the extension surface); a run that ends
+naturally with listeners armed parks one tiny watcher goroutine until Close (ctx never
+cancelled on natural completion); the signal-state registry grows one tiny entry per run;
+event-payload signals (`session_before_compact`/`session_before_tree`, types.ts:541/578) stay
+JSON-dropped (their payloads cross the bridge as JSON — a facade cannot ride a JSON bridge);
+`pi.exec` parks the JS thread for the command's duration (F2 divergence, unchanged — the
+abort kill now bounds it).
 
 ## F3 — OAuth login-callback bridge (medium-large; hardest)
 

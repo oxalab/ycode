@@ -11,6 +11,8 @@ import (
 	"path/filepath"
 	"testing"
 	"time"
+
+	"github.com/fastschema/qjs"
 )
 
 func jsonUnmarshalText(s string, v any) error {
@@ -559,6 +561,139 @@ func TestJSAPI_ExecPreAbortedSignal(t *testing.T) {
 	}
 	if killed := evalString(t, jrt, `String(JSON.parse(globalThis.__execRes).killed)`); killed != "true" {
 		t.Errorf("killed = %s, want true", killed)
+	}
+}
+
+// F4: the LIVE facade path — a cancelled run ctx resolved via the
+// __piSignalId marker short-circuits with no run. (The plain-map snapshot
+// fallback above does not exercise the id path; this test only passes
+// through it.)
+func TestJSAPI_ExecLiveSignalPreAborted(t *testing.T) {
+	jrt, exe := newExecFixture(t, t.TempDir())
+	t.Setenv("YCODE_EXEC_MODE", "slow")
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	facade := jrt.buildJSSignal(ctx)
+	if facade == nil {
+		t.Fatal("buildJSSignal returned nil")
+	}
+	stashGlobalValue(t, jrt, "__t_sig", facade)
+	evalJS(t, jrt, "livepreabort.js", execCallJS(exe, `{signal: globalThis.__t_sig}`))
+	_ = readExecResult(t, jrt)
+	if code := evalString(t, jrt, `JSON.parse(globalThis.__execRes).code`); code != "0" {
+		t.Errorf("code = %s, want 0", code)
+	}
+	if killed := evalString(t, jrt, `String(JSON.parse(globalThis.__execRes).killed)`); killed != "true" {
+		t.Errorf("killed = %s, want true", killed)
+	}
+}
+
+// F4: a mid-run abort kills the child (TS exec.ts:78-81 funnels the abort
+// into the same killProcess as the timeout). pi.exec parks the JS thread, so
+// the eval runs on its own goroutine and the test cancels the ctx from here;
+// only the __piSignalId path can observe a mid-run abort (the snapshot
+// fallback is checked once, pre-spawn).
+func TestJSAPI_ExecAbortMidRunKill(t *testing.T) {
+	jrt, exe := newExecFixture(t, t.TempDir())
+	t.Setenv("YCODE_EXEC_MODE", "slow")
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	facade := jrt.buildJSSignal(ctx)
+	if facade == nil {
+		t.Fatal("buildJSSignal returned nil")
+	}
+	stashGlobalValue(t, jrt, "__t_sig", facade)
+	start := time.Now()
+	done := make(chan error, 1)
+	go func() {
+		jrt.mu.Lock()
+		err := jrt.safeCall(func() error {
+			v, err := jrt.ctx.Eval("abortmidrun.js", qjs.Code(execCallJS(exe, `{signal: globalThis.__t_sig}`)), qjs.TypeGlobal())
+			if v != nil {
+				v.Free()
+			}
+			return err
+		})
+		jrt.mu.Unlock()
+		done <- err
+	}()
+	time.Sleep(200 * time.Millisecond) // let the child spawn and the eval park
+	cancel()
+	if err := <-done; err != nil {
+		t.Fatalf("exec eval: %v", err)
+	}
+	if elapsed := time.Since(start); elapsed > 15*time.Second {
+		t.Errorf("abort kill took %v — the child was not killed by the abort", elapsed)
+	}
+	if killed := evalString(t, jrt, `String(JSON.parse(globalThis.__execRes).killed)`); killed != "true" {
+		t.Errorf("killed = %s, want true (the sole abort indicator)", killed)
+	}
+}
+
+// F4: the tool-execute arg-3 signal is the live facade sharing the ctx.signal
+// abort state (TS: one signal object — the agent loop passes a.run.ctx
+// straight through). Pins the shape, the live read, and the shared state.
+func TestCallToolExecuteFacadeSignal(t *testing.T) {
+	jsAPI, ext, jrt := newAPIFixture(t)
+
+	live, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	jrt.SetToolCtxProvider(func() map[string]any {
+		return map[string]any{"cwd": "/real/cwd", "signal": live}
+	})
+	factoryJS := []byte(`module.exports = function (pi) {
+		pi.registerTool({
+			name: "sigEcho",
+			execute: function (toolCallId, params, signal, onUpdate, ctx) {
+				return { content: [{ type: "text", text: JSON.stringify({
+					aborted: signal ? signal.aborted : null,
+					id: signal ? signal.__piSignalId : null,
+					canListen: signal ? (typeof signal.addEventListener === "function") : null,
+					ctxAborted: ctx.signal ? ctx.signal.aborted : null,
+					sameId: (signal && ctx.signal) ? (signal.__piSignalId === ctx.signal.__piSignalId) : null
+				}) }] };
+			}
+		});
+	};`)
+	js, err := TranspileExtension("/test/sigecho.js", factoryJS, 1)
+	if err != nil {
+		t.Fatalf("transpile: %v", err)
+	}
+	fh, err := jrt.EvalModule("/test/sigecho.js", js)
+	if err != nil {
+		t.Fatalf("EvalModule: %v", err)
+	}
+	if err := jrt.InvokeFactory(fh, jsAPI.PIValue()); err != nil {
+		t.Fatalf("InvokeFactory: %v", err)
+	}
+	rt := ext.Tools["sigEcho"]
+	if rt == nil {
+		t.Fatal("sigEcho not registered")
+	}
+	result, err := rt.Definition.Execute(WithToolCallID(context.Background(), "call-sig"), []byte(`{}`))
+	if err != nil {
+		t.Fatalf("Execute: %v", err)
+	}
+	m := result.(map[string]any)
+	seen := m["content"].([]any)[0].(map[string]any)["text"].(string)
+	var payload map[string]any
+	if err := jsonUnmarshalText(seen, &payload); err != nil {
+		t.Fatalf("echo not JSON: %v (%s)", err, seen)
+	}
+	if payload["aborted"] != false {
+		t.Errorf("signal.aborted = %v, want false (live read of a live run ctx)", payload["aborted"])
+	}
+	if id, ok := payload["id"].(float64); !ok || id <= 0 {
+		t.Errorf("__piSignalId = %v, want a positive number (the live-state marker)", payload["id"])
+	}
+	if payload["canListen"] != true {
+		t.Errorf("canListen = %v, want true (addEventListener present on arg 3)", payload["canListen"])
+	}
+	if payload["ctxAborted"] != false {
+		t.Errorf("ctx.signal.aborted = %v, want false", payload["ctxAborted"])
+	}
+	if payload["sameId"] != true {
+		t.Errorf("sameId = %v, want true (arg-3 facade and ctx.signal share one abort state — TS same-object parity)", payload["sameId"])
 	}
 }
 
