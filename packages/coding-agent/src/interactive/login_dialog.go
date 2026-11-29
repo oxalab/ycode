@@ -24,11 +24,11 @@ import (
 	"runtime"
 	"strings"
 
-	"ycode/packages/tui"
-	"ycode/packages/tui/components"
 	core "ycode/packages/coding-agent/src/core"
 	"ycode/packages/coding-agent/src/core/tui/theme"
 	oauth "ycode/packages/llm/src/utils/oauth"
+	"ycode/packages/tui"
+	"ycode/packages/tui/components"
 )
 
 // LoginDialog is the OAuth/API-key login dialog (login-dialog.ts).
@@ -89,6 +89,15 @@ func NewLoginDialog(engine *tui.TUI, providerId, providerName string, th *theme.
 	return d
 }
 
+// loginProviderUsesCallbackServer reads the provider's UsesCallbackServer
+// flag from the oauth registry (F3 — the first Go consumer of the flag; TS
+// reads providerInfo?.usesCallbackServer at interactive-mode.ts:4685).
+// Unknown ids → false (TS `?? false`).
+func loginProviderUsesCallbackServer(providerID string) bool {
+	provider, ok := oauth.GetOAuthProvider(providerID)
+	return ok && provider.UsesCallbackServer()
+}
+
 // Start runs AuthStorage.Login on a goroutine, wiring the show* callbacks. The
 // cancel context is stored so cancelLogin (Escape) / orchestrator Stop can abort
 // an in-flight flow. Calls onComplete exactly once when Login returns.
@@ -99,6 +108,19 @@ func (d *LoginDialog) Start(auth *core.AuthStorage) {
 		Cancel: ctx,
 		OnAuth: func(info oauth.OAuthAuthInfo) {
 			d.engine.Mutate(func() { d.showAuth(info.URL, info.Instructions) })
+			// F3 (TS parity, interactive-mode.ts:4724-4739): providers that
+			// use a callback server get a paste input armed alongside the
+			// auth URL — the user can complete the flow in a browser and
+			// paste the redirect URL/code; the value reaches the login fn via
+			// its next OnPrompt/OnManualCodeInput (promptCh, cap 1). Bridged
+			// providers own no Go callback server, so the paste is their
+			// primary completion path.
+			if loginProviderUsesCallbackServer(d.provider) {
+				d.engine.Mutate(func() {
+					d.showPrompt("Paste redirect URL below, or complete login in browser:", "")
+					d.promptActive = true
+				})
+			}
 		},
 		OnPrompt: func(prompt oauth.OAuthPrompt) (string, error) {
 			d.engine.Mutate(func() { d.showPrompt(prompt.Message, prompt.Placeholder) })

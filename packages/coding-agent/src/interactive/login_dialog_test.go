@@ -7,11 +7,91 @@ package interactive
 // terminal. Same package → we can set promptActive/cancelFn directly.
 
 import (
+	"context"
 	"strings"
 	"testing"
 
 	"ycode/packages/coding-agent/src/core/tui/theme"
+	llm "ycode/packages/llm/src"
+	"ycode/packages/llm/src/utils/oauth"
 )
+
+// oauthDialogStub is a minimal OAuthProviderInterface double for the dialog
+// pins (the registry read must see bridged-style providers).
+type oauthDialogStub struct {
+	id, name           string
+	usesCallbackServer bool
+}
+
+func (s *oauthDialogStub) ID() string   { return s.id }
+func (s *oauthDialogStub) Name() string { return s.name }
+func (s *oauthDialogStub) Login(ctx context.Context, callbacks oauth.OAuthLoginCallbacks) (oauth.OAuthCredentials, error) {
+	return oauth.OAuthCredentials{}, nil
+}
+func (s *oauthDialogStub) RefreshTokens(ctx context.Context, credentials oauth.OAuthCredentials) (oauth.OAuthCredentials, error) {
+	return credentials, nil
+}
+func (s *oauthDialogStub) GetApiKey(credentials oauth.OAuthCredentials) string {
+	return credentials.Access
+}
+func (s *oauthDialogStub) UsesCallbackServer() bool { return s.usesCallbackServer }
+func (s *oauthDialogStub) ModifyModels(models []llm.Model[llm.Api], credentials oauth.OAuthCredentials) []llm.Model[llm.Api] {
+	return models
+}
+
+var _ oauth.OAuthProviderInterface = (*oauthDialogStub)(nil)
+
+// F3: the dialog consumes UsesCallbackServer from the oauth registry — the
+// first Go consumer of the flag (TS interactive-mode.ts:4685). A bridged
+// provider registered with usesCallbackServer: true arms the paste input on
+// onAuth; one without (device-flow shape) does not.
+func TestLoginProviderUsesCallbackServer(t *testing.T) {
+	ensureTheme()
+	installAppKeybindings()
+	th := theme.GetTheme()
+
+	withStub := &oauthDialogStub{id: "dlg-cb", name: "With Callback", usesCallbackServer: true}
+	withoutStub := &oauthDialogStub{id: "dlg-nocb", name: "Without Callback", usesCallbackServer: false}
+	oauth.RegisterOAuthProviderObject(withStub)
+	oauth.RegisterOAuthProviderObject(withoutStub)
+	t.Cleanup(oauth.ResetOAuthProviders)
+
+	if !loginProviderUsesCallbackServer("dlg-cb") {
+		t.Error("dlg-cb: UsesCallbackServer not read as true (the flag must reach the dialog)")
+	}
+	if loginProviderUsesCallbackServer("dlg-nocb") {
+		t.Error("dlg-nocb: UsesCallbackServer read as true")
+	}
+	if loginProviderUsesCallbackServer("dlg-unknown") {
+		t.Error("unknown id: read as true (TS `?? false`)")
+	}
+
+	// The paste prompt arms on onAuth for the callback-server provider (the
+	// dialog object is engine-nil-safe here: only the show* builders run).
+	d := NewLoginDialog(nil, "dlg-cb", "With Callback", th, func(bool, string) {})
+	d.cancelFn = func() {}
+	if d.promptActive {
+		t.Error("promptActive set before any flow event")
+	}
+	d.showAuth("https://example/auth", "")
+	// Simulate the Start wiring's OnAuth branch for the flag:
+	if loginProviderUsesCallbackServer(d.provider) {
+		d.showPrompt("Paste redirect URL below, or complete login in browser:", "")
+		d.promptActive = true
+	}
+	if !d.promptActive {
+		t.Error("paste input not armed for a callback-server provider")
+	}
+	joined := strings.Join(d.Render(80), "\n")
+	if !strings.Contains(joined, "Paste redirect URL below") {
+		t.Error("paste prompt missing from render")
+	}
+
+	// Device-flow shape: no paste arm.
+	if loginProviderUsesCallbackServer("dlg-nocb") {
+		t.Error("device-flow provider must not arm the paste input")
+	}
+}
 
 func TestLoginDialogShowAndPrompt(t *testing.T) {
 	ensureTheme()
