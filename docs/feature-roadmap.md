@@ -10,7 +10,8 @@ before code, hand-verify the TS reference at source, mutation-verify every fix (
 
 The order below is the recommended queue — dependency-driven, not priority-ranked. Any item can
 jump ahead if its capability is needed sooner. **Status: F1 ✅ RESOLVED 2026-11-25; F2 ✅
-RESOLVED 2026-11-27; F4 ✅ RESOLVED 2026-11-28; F3 pending.**
+RESOLVED 2026-11-27; F4 ✅ RESOLVED 2026-11-28; F3 ✅ RESOLVED 2026-11-29 — the post-audit
+roadmap is CLOSED (all four items resolved).**
 
 ---
 
@@ -238,28 +239,119 @@ JSON-dropped (their payloads cross the bridge as JSON — a facade cannot ride a
 `pi.exec` parks the JS thread for the command's duration (F2 divergence, unchanged — the
 abort kill now bounds it).
 
-## F3 — OAuth login-callback bridge (medium-large; hardest)
+## F3 — OAuth login-callback bridge — ✅ RESOLVED (2026-11-29)
 
-**Goal**: custom providers registered from JS extensions can carry OAuth login flows — the
-last story-38 residual, and the natural sequel to story 41's add-second-model TUI work.
+**Ground truth (hand-verified at source)**: the TS contract is fully generic over the oauth
+registry — `pi.registerProvider(name, {oauth: {name, usesCallbackServer?, async
+login(callbacks), async refreshToken(credentials), getApiKey(credentials)}})` (the documented
+shape, extensions.md:1575-1595); registration forces id = provider name and
+`registerOAuthProvider(oauthProvider)` stores the object unconditionally (model-registry
+ts:857-864 — a bridged config overwriting a BUILTIN id's entry is legal TS);
+`authStorage.login` awaits `provider.login(callbacks)` and stores `{type:"oauth", ...creds}`
+(extra keys survive — TS OAuthCredentials carries `[key: string]: unknown`); refresh goes
+through `provider.refreshToken`/`getApiKey` under a storage lock (auth-storage.ts:400-419 —
+the still-valid shortcut checks `Date.now() < cred.expires`); the dialog provides
+{onAuth, onPrompt→Promise<string>, onProgress, onSelect, onManualCodeInput, signal=dialog.signal}
+(interactive-mode.ts:4720-4760), and a builtin lifecycle is onAuth → MINUTES-long
+`await onManualCodeInput()` → onProgress → return creds. Go's gaps (agent-mapped, load-bearing
+spots hand-verified): (a) JS functions drop at the JSON bridge — `jsProviderConfigToGo`
+stringifies the config, so login/refreshToken/getApiKey never reached Go and
+`ProviderConfig.OAuth any` stayed nil; (b) **the trap**: `applyProviderConfig` called
+`oauth.RegisterOAuthProvider(providerName)`, whose restore-builtin-or-DELETE semantics
+(llm index.go:55-65) made a bridged provider fail /login "unknown OAuth provider" — the exact
+inverse of TS's object registration; (c) `UsesCallbackServer` had ZERO Go consumers;
+(d) no Go-awaits-JS-promise path existed (`fireJSON` stringifies a returned Promise as "{}").
 
-**Ground truth**: TS model-registry.ts:857-864 registers function-carrying provider objects;
-story 42 made the non-oauth path work end-to-end (real providerActions flush at bindCore).
-What remains: a provider config whose auth method is a JS login function must be callable from
-Go (the login dialog invokes it; the flow opens a browser and waits for a redirect server for
-minutes) and may call back into `pi`/ui while running.
+**The reverse-invocation contract (the design heart)**: a minutes-long flow cannot park the JS
+thread (j.mu would freeze every handler and emit) and a goroutine cannot invoke JS
+(non-reentrancy). So Go fires the pinned login fn inside ONE short fresh Eval — only the fn's
+SYNCHRONOUS prefix runs; its `await`s pend as promises (the eval's completion value is the
+string "started", never a promise — the F2 QJS_Eval await-deadlock gotcha) — then the runtime
+goes IDLE while the Go dialog blocks for minutes in its own goroutine. The callbacks object is
+built by the FOURTH bootstrap eval ("oauth.js", the shims/actions/signal precedent):
+`__piMakeLoginCallbacks(callId)` — onAuth/onProgress fire-and-forget via `__piLoginNotify`
+(the __piSubmitAction never-block contract); onPrompt/onSelect/onManualCodeInput return plain
+JS promises registered in `__piPendingWaits[callId]` + notify Go (the __piPendingActions
+mechanism — NO async proxies); `signal` is the F4 live facade over the caller's cancel ctx
+(stashed on `__oauth_signal`, consumed by the begin eval). Each user answer settles the next
+pending wait via `SettleOAuthWait` (the completeAction shape: fresh Eval, job pump runs the
+login fn's continuation); the final credentials arrive through the fn's promise
+`.then` → `__piCallDone` (a Go SetFunc) → DoneCh. The JS thread never parks for the flow's
+duration. Registration pins the functions via `pinCallable` during the factory's Eval (the F1
+command-registration precedent) into `JSOAuthHandles` (types.go) — OAuth counts as present iff
+a login fn exists (a functionless JSON oauth object is nil'd, TS would throw at login time).
 
-**Scope sketch**: this is the hardest qjs problem in the queue — a minutes-long flow cannot
-park the JS thread like `ui.input`, and invoking a pinned JS function from a goroutine crashes
-the non-reentrant runtime. Real design work required (likely a dedicated runtime-invocation
-contract or a queued scheme built on F1's machinery), plus the auth-storage plumbing to accept
-a bridged login result. Do this one with fresh context, not late in a long turn.
+**Implementation**:
+- *extensions*: js_runtime.go pending-call registry + `__piLoginNotify`/`__piCallDone`
+  SetFuncs + the "oauth.js" bootstrap eval; NEW js_oauth.go — `OAuthCall`{NotifyCh buffered
+  64 non-blocking, DoneCh buffered 1}, `BeginOAuthLogin(handle, signalFacade)` /
+  `BeginOAuthRefresh(handle, credsJSON)` / `SettleOAuthWait(callID, ok, rawAnswer)` (every TS
+  wait resolves a plain string — no JSON parsing in the shim) / `CancelOAuthWait` =
+  settle(false, "Login cancelled") — the TS manualCodeReject observable; Close delivers a
+  failure to every pending call; `SignalFacade(ctx)`, `CallOAuthGetApiKey` /
+  `CallOAuthModifyModels` (sync fireJSON under j.mu — args ride UNQUOTED: fireJSON embeds the
+  args JSON as a JS literal, so the objects arrive as real objects); `ParseOAuthCredentialsJSON`
+  / `OAuthCredentialsJSON` (refresh/access/expires by key, every other key → Extra).
+- *core*: NEW agent_session_js_oauth.go — the choreography (a pump goroutine routes notifies
+  to the dialog's OAuthLoginCallbacks and settles each blocking wait with the user's answer;
+  blocking callbacks hold the pump — by design; ctx cancel → CancelOAuthWait + the dialog's
+  select-vs-ctx.Done returns the error, settling as a rejection); `extensionJSRuntime()`
+  late-bound via resourceLoader; the flush conversion (providerActions closure) turns
+  `*JSOAuthHandles` into a delegating `*OAuthProviderConfig`; model_registry.go gains
+  `UsesCallbackServer` + `oauthProviderAdapter` (implements llm.OAuthProviderInterface over
+  the func fields; ModifyModels converts value/ptr model slices; nil func = TS-optional
+  identity) and `applyProviderConfig` now calls the NEW
+  `oauth.RegisterOAuthProviderObject(adapter)` (llm index.go — TS
+  `oauthProviderRegistry.set(provider.id, provider)`) — **the trap fixed**;
+  RegisterOAuthProvider(id) keeps its restore-builtin-or-delete semantics for its other
+  callers.
+- *interactive*: `loginProviderUsesCallbackServer` — the FIRST Go consumer of the flag; on
+  auth, callback-server providers arm the paste input alongside the URL (TS
+  interactive-mode.ts:4724-4739 parity — the paste lands via promptCh into the fn's next
+  OnPrompt/OnManualCodeInput).
 
-**Tests**: provider with a JS login fn registered → login invoked → credentials stored and
-refresh works; failure paths (user cancels, callback server times out); the login dialog reads
-`UsesCallbackServer` correctly for bridged providers.
+**BONUS FIXES (two pre-existing refresh-path bugs, found by the F3 end-to-end test)**:
+1. `refreshOAuthTokenWithLock`'s still-valid shortcut (auth_storage.go:447) had DROPPED TS's
+   expiry check (auth-storage.ts:418 `Date.now() < cred.expires`) — it proxied expiry through
+   a non-empty-Access test, so an expired token with a non-empty Access stayed on the shortcut
+   forever — AND returned an internal `OAuthCredential` VALUE that the `*oauth.OAuthCredentials`
+   assertion at :497 could never match: the refresh path could never serve a key at all.
+   Fixed: expiry-gated (`getCurrentTimeMillis() < cred.Expires && cred.Access != ""`) +
+   returns the llm-typed credential; the dead `oauth_GetApiKey` helper removed.
+2. The creds map built for `GetOAuthApiKey` (auth_storage.go:459) set `Access: value.Refresh`
+   — the refresh fn received the REFRESH token as its access token; TS builds the map
+   verbatim. Fixed to `Access: value.Access`.
 
-**Risk**: high — new cross-runtime invocation pattern.
+**Tests**: extensions (handles pinned + name/usesCallbackServer through the bridge; no-login
+oauth → nil; the full login choreography auth→prompt→settle→progress→done with Extra keys;
+cancel; onSelect settles as a rejection; the signal facade reading aborted live; refresh
+round-trip; getApiKey sync; Close delivering to pending calls; creds parse/round-trip);
+core (the END-TO-END chain: JS extension → flush → adapter in the oauth registry [the trap
+assertion] → AuthStorage.Login drives the JS flow through dialog-shaped callbacks → creds
+stored in a t.TempDir auth.json with Extra → GetApiKey via the JS getApiKey → expired →
+refresh via the JS refreshToken → persisted; registry semantics: bridged overwrite of a
+builtin id is TS-faithful, Reset restores); interactive (the UsesCallbackServer read +
+paste-arm render pin).
+
+**Mutations: 8/8 detected** — oauth handles not pinned; begin eval never calls the fn;
+notify dropped (no auth/prompt events); settle resolves nothing; creds parse drops Extra;
+GetApiKey delegate returns ""; UsesCallbackServer flipped; adapter not registered (the
+delete-trap restored). Build + vet + full suite + `-count=3` green.
+
+**Residuals (documented)**: no mid-login select UI — a JS login fn's `callbacks.onSelect`
+settles as a rejection ("onSelect is not supported in this build"); TS builtins never call it
+and Go's OAuthLoginCallbacks has no OnSelect — a future select UI would resolve the wait with
+the chosen option id. A bridged refresh fn must not await host-deferred promises (nothing
+will settle them — TS's refreshToken(credentials) has no callbacks either; pure-JS awaits
+settle in the begin eval's own job drain, pi.exec-backed steps run sync inside the eval —
+the TS event-loop constraint parity: a sync-blocking login/refresh fn blocks the TS event
+loop identically). JSON static extension configs cannot carry login fns (same as TS — the
+functions only exist in factory code). Re-registration pins fresh handles (the holder
+accumulates — same magnitude as command re-registration). NotifyCh overflow drops events
+(human-paced; 64 slots). Fire latency for the FINAL credentials = the settle eval that
+released the last wait (the job pump), otherwise the next runtime entry.
+
+**This closes the post-audit roadmap: F1→F2→F4→F3 all resolved.**
 
 ---
 
