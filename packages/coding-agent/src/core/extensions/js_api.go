@@ -372,6 +372,7 @@ func BuildJSAPI(jrt *JSRuntime, extension *Extension, runtime *ExtensionRuntime,
 		var timeout int64
 		execCwd := ""
 		preAborted := false
+		var abortCtx context.Context
 		if len(args) > 2 {
 			if om, ok := jsValueToGo(args[2]).(map[string]any); ok {
 				if tv, ok := om["timeout"].(float64); ok && tv > 0 {
@@ -380,12 +381,22 @@ func BuildJSAPI(jrt *JSRuntime, extension *Extension, runtime *ExtensionRuntime,
 				if cv, ok := om["cwd"].(string); ok {
 					execCwd = cv
 				}
-				// ctx.signal is the story-42 {aborted} snapshot (live abort
-				// arrives with F4); TS exec.ts:66-68 short-circuits an
-				// already-aborted signal before any work.
+				// options.signal (F4): the live facade carries __piSignalId —
+				// resolve it to the run's abort state for the LIVE pre-abort
+				// read and the mid-run kill (TS exec.ts:78-81 kills on abort).
+				// A plain {aborted} map (JSON bridges, old tests) keeps the
+				// snapshot pre-abort check.
 				if sig, ok := om["signal"].(map[string]any); ok {
-					if ab, _ := sig["aborted"].(bool); ab {
-						preAborted = true
+					if idf, ok := sig["__piSignalId"].(float64); ok {
+						if st := jrt.signalStateByID(int64(idf)); st != nil {
+							abortCtx = st.ctx
+							preAborted = st.ctx.Err() != nil
+						}
+					}
+					if abortCtx == nil {
+						if ab, _ := sig["aborted"].(bool); ab {
+							preAborted = true
+						}
 					}
 				}
 			}
@@ -409,8 +420,11 @@ func BuildJSAPI(jrt *JSRuntime, extension *Extension, runtime *ExtensionRuntime,
 		}
 		// BLOCKS the JS thread for the command's duration (see the install
 		// comment — the ui.input idiom; the timeout option is how callers
-		// bound it, exactly as in TS's inline-bash example).
-		res := execCommand(command, argList, execCwd, timeout)
+		// bound it, exactly as in TS's inline-bash example). abortCtx arms
+		// the mid-run kill: an abort during the run SIGTERMs the child and
+		// resolves killed:true — TS parity (exec.ts funnels timeout AND
+		// abort into the same killProcess).
+		res := execCommand(command, argList, execCwd, timeout, abortCtx)
 		return goToJSValue(ctx, map[string]any{
 			"stdout": res.Stdout,
 			"stderr": res.Stderr,
@@ -507,11 +521,23 @@ func jsToolDefToGo(v *qjs.Value, jrt *JSRuntime) (*ToolDefinition, error) {
 			if err != nil {
 				return nil, fmt.Errorf("build tool ctx: %w", err)
 			}
-			// TS arg 3 is the run's live AbortSignal; a Go context.Context can't
-			// cross the JSON bridge, so it rides as an {aborted} snapshot.
-			aborted := ctx != nil && ctx.Err() != nil
-			signalObj := map[string]any{"aborted": aborted}
-			return jrt.CallToolExecuteWithJSCtx(exHandle, ToolCallIDFromContext(ctx), params, signalObj, jsCtx)
+			// TS arg 3 is the run's live AbortSignal (F4): the runner ctx map's
+			// signal ctx IS the execute ctx during a run (the agent loop passes
+			// a.run.ctx straight through), so the facade shares the ctx.signal
+			// abort state — listeners registered through either are shared,
+			// TS-faithfully. No run signal (pre-bind/unit tests calling
+			// Definition.Execute directly) keeps the {aborted} JSON snapshot.
+			var signalArg any
+			if runSig, ok := runnerCtx["signal"].(context.Context); ok && runSig != nil {
+				if sigFacade := jrt.buildJSSignal(runSig); sigFacade != nil {
+					signalArg = sigFacade // consumed by the bridge — no Free
+				}
+			}
+			if signalArg == nil {
+				aborted := ctx != nil && ctx.Err() != nil
+				signalArg = map[string]any{"aborted": aborted}
+			}
+			return jrt.CallToolExecuteWithJSCtx(exHandle, ToolCallIDFromContext(ctx), params, signalArg, jsCtx)
 		}
 	} else {
 		ex.Free()

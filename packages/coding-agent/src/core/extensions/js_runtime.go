@@ -15,6 +15,7 @@ package extensions
 //     boundary).
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"strings"
@@ -92,6 +93,19 @@ type JSRuntime struct {
 	// empty). Kept as a field so tests and diagnostics can surface it — a
 	// silently-failing completion would strand the shim promise forever.
 	lastCompleteErr string
+
+	// --- F4: live abort signal (ctx.signal) ---
+	// One abort state per run ctx (the context returned by Agent.Signal()).
+	// Keyed by the ctx VALUE so the ctx.signal facade and the tool-execute
+	// arg-3 facade — the same ctx in Go, the same signal object in TS — share
+	// one state and one listener set. Entries are tiny and never pruned (one
+	// per run with a signal-bearing ctx build; the same magnitude as the F1
+	// holder pins — documented negligible). Lock order: j.mu may be held when
+	// taking signalStatesMu, never the reverse.
+	signalStates     map[context.Context]*jsSignalState
+	signalStatesByID map[int64]*jsSignalState
+	signalStatesMu   sync.Mutex
+	nextSignalID     int64
 }
 
 // jsActionRequest is one deferred ctx-action invocation enqueued by the JS
@@ -223,6 +237,30 @@ func (j *JSRuntime) installMinimalShims() error {
 		j.enqueueAction(req)
 		return c.NewUndefined(), nil
 	})
+	// __piSignalAborted(id): the live aborted read behind the ctx.signal
+	// facade's `get aborted()` accessor (F4). Same contract as
+	// __piSubmitAction: never blocks, touches nothing but its args (a
+	// mutex-protected map read + a ctx.Err check).
+	setFuncNoLeak(c, "__piSignalAborted", func(t *qjs.This) (*qjs.Value, error) {
+		args := t.Args()
+		var id int64
+		if len(args) > 0 {
+			id = int64(args[0].Int32())
+		}
+		return c.NewBool(j.signalAborted(id)), nil
+	})
+	// __piSignalWatch(id): arm the abort watcher on the first listener
+	// registration (idempotent per signal state). Spawns a goroutine — pure
+	// Go, no qjs access from inside this callback.
+	setFuncNoLeak(c, "__piSignalWatch", func(t *qjs.This) (*qjs.Value, error) {
+		args := t.Args()
+		var id int64
+		if len(args) > 0 {
+			id = int64(args[0].Int32())
+		}
+		j.signalWatch(id)
+		return c.NewUndefined(), nil
+	})
 	// Build the Go-owned holder object. We keep a Go reference (j.holder) so
 	// pinCallable can SetPropertyStr on it directly without Eval.
 	j.holder = c.NewObject()
@@ -317,6 +355,59 @@ func (j *JSRuntime) installMinimalShims() error {
 					__piSubmitAction(id, name, payload, withSessionId);
 				});
 			};
+		};
+	})();`), qjs.TypeGlobal())
+	if err != nil {
+		return err
+	}
+	// Signal-bridge globals (F4): the live ctx.signal facade. The facade must
+	// be a JS object with a REAL getter for `aborted` — a SetFunc-backed
+	// method would break `if (signal.aborted)` truthiness and vanish from
+	// JSON (function props are dropped by JSON.stringify, which would also
+	// silently break pi.exec's pre-abort check). So it is built per ctx
+	// render by __piMakeSignal(id) — the actionShim pattern (a small Eval at
+	// handler time; j.mu held by the caller). Listener identity/once/splice
+	// semantics are JS-native (Go has no JS-value identity API); the Go side
+	// only answers live aborted reads (__piSignalAborted) and arms the abort
+	// watcher (__piSignalWatch, once per signal state). A separate, small
+	// Eval keeps the three bootstrap scripts independent (the eval-shape
+	// lesson at the shims.js comment above).
+	_, err = j.ctx.Eval("signal.js", qjs.Code(`(function(){
+		globalThis.__piSignalListeners = {};
+		globalThis.__piMakeSignal = function (id) {
+			var listeners = globalThis.__piSignalListeners[id];
+			if (!listeners) listeners = globalThis.__piSignalListeners[id] = [];
+			return {
+				__piSignalId: id,
+				get aborted() { return globalThis.__piSignalAborted(id) === true; },
+				addEventListener: function (type, fn, opts) {
+					if (typeof fn !== "function") return undefined;
+					listeners.push({ fn: fn, once: !!(opts && opts.once === true) });
+					globalThis.__piSignalWatch(id);
+					return undefined;
+				},
+				removeEventListener: function (type, fn) {
+					for (var i = 0; i < listeners.length; i++) {
+						if (listeners[i].fn === fn) { listeners.splice(i, 1); return; }
+					}
+					return undefined;
+				},
+			};
+		};
+		// __piFireSignal(id): invoke every registered listener (Node dispatch
+		// semantics: a throwing listener must not stop the others; once-fired
+		// listeners are removed first so a re-entry cannot re-call them).
+		// Listeners are invoked with no arguments — the reference examples
+		// (ssh.ts/sandbox/subagent) never read the abort event object.
+		globalThis.__piFireSignal = function (id) {
+			var listeners = globalThis.__piSignalListeners[id];
+			if (!listeners) return undefined;
+			for (var i = 0; i < listeners.length; ) {
+				var l = listeners[i];
+				if (l.once) { listeners.splice(i, 1); } else { i++; }
+				try { l.fn(); } catch (e) { }
+			}
+			return undefined;
 		};
 	})();`), qjs.TypeGlobal())
 	if err != nil {
@@ -828,6 +919,105 @@ func (j *JSRuntime) isDead() bool {
 	return j.rt == nil || j.poisoned
 }
 
+// --- F4: live abort signal state ---
+
+// jsSignalState is the Go-side abort source for one run: the context returned
+// by Agent.Signal(). That ctx is cancelled ONLY by Abort() (runWithLifecycle
+// never cancels on natural completion), so ctx.Err() != nil is exactly TS's
+// signal.aborted — false forever on natural completion (TS's discarded
+// controller), true the moment the run aborts.
+type jsSignalState struct {
+	id        int64
+	ctx       context.Context
+	watchOnce sync.Once
+}
+
+// signalStateFor returns (creating on first use) the abort state for sig.
+// Takes only signalStatesMu — safe from a Go callback and from buildJSSignal
+// (which holds j.mu; lock order j.mu → signalStatesMu, never reversed).
+func (j *JSRuntime) signalStateFor(sig context.Context) *jsSignalState {
+	j.signalStatesMu.Lock()
+	defer j.signalStatesMu.Unlock()
+	if st, ok := j.signalStates[sig]; ok {
+		return st
+	}
+	if j.signalStates == nil {
+		j.signalStates = make(map[context.Context]*jsSignalState)
+		j.signalStatesByID = make(map[int64]*jsSignalState)
+	}
+	j.nextSignalID++
+	st := &jsSignalState{id: j.nextSignalID, ctx: sig}
+	j.signalStates[sig] = st
+	j.signalStatesByID[st.id] = st
+	return st
+}
+
+// signalAborted reports the live abort read behind the facade's getter.
+// Unknown ids read false (only reachable for a hand-built id — facades always
+// come from buildJSSignal, which registers the state first).
+func (j *JSRuntime) signalAborted(id int64) bool {
+	j.signalStatesMu.Lock()
+	st := j.signalStatesByID[id]
+	j.signalStatesMu.Unlock()
+	if st == nil {
+		return false
+	}
+	return st.ctx.Err() != nil
+}
+
+// signalStateByID resolves the abort state behind a facade's __piSignalId
+// marker (pi.exec's options path). nil for unknown ids.
+func (j *JSRuntime) signalStateByID(id int64) *jsSignalState {
+	j.signalStatesMu.Lock()
+	defer j.signalStatesMu.Unlock()
+	return j.signalStatesByID[id]
+}
+
+// signalWatch arms the abort watcher exactly once per state (addEventListener
+// calls it on every registration; the watcher is idempotent). If the signal
+// is ALREADY aborted the watcher is not started — Node fires no retroactive
+// abort events for listeners added after the fact (check signal.aborted
+// first, as the reference examples do).
+func (j *JSRuntime) signalWatch(id int64) {
+	j.signalStatesMu.Lock()
+	st := j.signalStatesByID[id]
+	j.signalStatesMu.Unlock()
+	if st == nil || st.ctx.Err() != nil {
+		return
+	}
+	st.watchOnce.Do(func() { go j.watchSignal(st) })
+}
+
+// watchSignal waits for the run's abort and fires the JS-side listeners from
+// a fresh Eval entry — the completeAction shape (qjs forbids re-entrancy, so
+// the fire can never run inside the handler Eval that registered the
+// listener; it waits on j.mu and runs when the runtime is next free). Fire
+// latency is therefore the next runtime entry (~immediate when the runtime
+// is idle, after the current eval when it is parked) — TS dispatches
+// synchronously on abort; documented divergence. A run that ends naturally
+// never cancels its ctx, so the watcher parks until Close (quit) — one tiny
+// goroutine per listener-arming run, documented negligible.
+func (j *JSRuntime) watchSignal(st *jsSignalState) {
+	select {
+	case <-st.ctx.Done():
+	case <-j.quit:
+		return
+	}
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	if j.rt == nil || j.poisoned {
+		return
+	}
+	expr := fmt.Sprintf(`globalThis.__piFireSignal(%d); "fired";`, st.id)
+	_ = j.safeCall(func() error {
+		v, err := j.ctx.Eval("fire-signal.js", qjs.Code(expr), qjs.TypeGlobal())
+		if v != nil {
+			v.Free()
+		}
+		return err
+	})
+}
+
 // DispatchPendingActions drains every queued ctx action synchronously (each
 // one executed + settled). Production uses the dispatcher goroutine; tests
 // call this for determinism instead of racing goroutine scheduling.
@@ -864,14 +1054,20 @@ func (j *JSRuntime) runnerCtxMap() (runnerCtx map[string]any) {
 
 // CallToolExecuteWithJSCtx is the ctx-rich form of the tool-execute invoke: it
 // passes (toolCallId, params, signal, null, ctx) with the ctx as a pre-built
-// JS value (toolCallId/params/signal still cross as JSON). Mirrors
+// JS value (toolCallId/params still cross as JSON). Mirrors
 // CallHandlerWithJSCtx; used by the JS tool bridge so execute's 5th argument
 // carries the full runner ctx (cwd/model/isIdle/ui/...), which can't survive a
 // JSON round-trip.
 //
-// OWNERSHIP: CONSUMES ctxValue (qjs SetPropertyStr takes the value's
-// reference — freeing it afterward is a double-free that corrupts the WASM
-// heap). On a dead/poisoned runtime the value is left to Close's reap.
+// signalObj is the F4 live AbortSignal facade (*qjs.Value — stashed on
+// globalThis.__jscall_signal and referenced inline, exactly like __jscall_ctx)
+// or plain JSON data (the story-42 {aborted} snapshot path; unit tests and
+// no-run executes).
+//
+// OWNERSHIP: CONSUMES ctxValue AND a *qjs.Value signalObj (qjs SetPropertyStr
+// takes the value's reference — freeing it afterward is a double-free that
+// corrupts the WASM heap). On a dead/poisoned runtime the values are left to
+// Close's reap.
 func (j *JSRuntime) CallToolExecuteWithJSCtx(executeHandle int64, toolCallID string, params, signalObj any, ctxValue *qjs.Value) (any, error) {
 	j.mu.Lock()
 	defer j.mu.Unlock()
@@ -882,21 +1078,39 @@ func (j *JSRuntime) CallToolExecuteWithJSCtx(executeHandle int64, toolCallID str
 		return nil, errPoisonedRuntime
 	}
 	// Flat 5-element args array: the head pieces marshal individually and the
-	// ctx rides as a live globalThis reference (NOT nested — a marshaled
-	// []any{toolCallID, params, signal, nil} would arrive as ONE array arg).
-	// Marshal before stashing so a failure leaves us owning ctxValue.
+	// live values (ctx, signal facade) ride as globalThis references (NOT
+	// nested — a marshaled []any{toolCallID, params, signal, nil} would arrive
+	// as ONE array arg). Marshal before stashing so a failure leaves us
+	// owning ctxValue.
 	idJSON, errID := json.Marshal(toolCallID)
 	paramsJSON, errParams := json.Marshal(params)
-	signalJSON, errSignal := json.Marshal(signalObj)
+	signalValue, isValue := signalObj.(*qjs.Value)
+	signalJSON := "null"
+	var errSignal error
+	if isValue {
+		signalJSON = "globalThis.__jscall_signal" // inline reference; stashed below
+	} else {
+		var sb []byte
+		sb, errSignal = json.Marshal(signalObj)
+		if errSignal == nil && len(sb) > 0 {
+			signalJSON = string(sb)
+		}
+	}
 	if errID != nil || errParams != nil || errSignal != nil {
 		j.safeCall(func() error { ctxValue.Free(); return nil })
 		return nil, fmt.Errorf("marshal tool args: %v/%v/%v", errID, errParams, errSignal)
 	}
 	g := j.ctx.Global()
 	setPropertyNoLeak(g, "__jscall_ctx", ctxValue) // consumes ctxValue's ref
+	if isValue {
+		setPropertyNoLeak(g, "__jscall_signal", signalValue) // consumes the facade's ref
+	}
 	argsJSON := fmt.Sprintf(`[%s, %s, %s, null, globalThis.__jscall_ctx]`, idJSON, paramsJSON, signalJSON)
 	out, err := j.fireJSON(executeHandle, argsJSON)
 	setPropertyNoLeak(g, "__jscall_ctx", j.ctx.NewUndefined()) // releases the ctx ref the property held
+	if isValue {
+		setPropertyNoLeak(g, "__jscall_signal", j.ctx.NewUndefined()) // releases the facade ref the property held
+	}
 	return out, err
 }
 

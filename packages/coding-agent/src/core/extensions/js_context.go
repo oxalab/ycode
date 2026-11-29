@@ -33,6 +33,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 
 	"github.com/fastschema/qjs"
 )
@@ -73,14 +74,15 @@ func BuildJSContext(jrt *JSRuntime, runnerCtx map[string]any) (*qjs.Value, error
 		setPropertyNoLeak(obj, "hasPendingMessages", ctx.NewBool(hasPM))
 	}
 
-	// signal: TS ctx.signal is the live AbortSignal (types.ts:309-311). A Go
-	// context.Context can't cross the bridge, so it renders as
-	// {aborted: <ctx.Err() != nil at build time>} — a snapshot, not live
-	// polling (documented divergence).
+	// signal: TS ctx.signal is the live AbortSignal (types.ts:313-314) —
+	// undefined when no run is active (a nil ctx omits the property, already
+	// correct). F4 renders it as the live facade (buildJSSignal): a real
+	// `aborted` getter answering ctx.Err() at every read, plus
+	// addEventListener/removeEventListener backed by the Go abort watcher.
 	if sig, ok := runnerCtx["signal"].(context.Context); ok && sig != nil {
-		sigObj := ctx.NewObject()
-		setPropertyNoLeak(sigObj, "aborted", ctx.NewBool(sig.Err() != nil))
-		setPropertyNoLeak(obj, "signal", sigObj)
+		if sigObj := jrt.buildJSSignal(sig); sigObj != nil {
+			setPropertyNoLeak(obj, "signal", sigObj) // consumes the ref — no Free
+		}
 	}
 
 	// model: marshal the model object through JSON.
@@ -137,6 +139,33 @@ func BuildJSContext(jrt *JSRuntime, runnerCtx map[string]any) (*qjs.Value, error
 	}
 
 	return obj, nil
+}
+
+// buildJSSignal returns a fresh JS value implementing the live AbortSignal
+// facade for sig via the __piMakeSignal(id) factory (F4). The returned value
+// holds one reference — the caller consumes it via SetPropertyStr (the
+// story-42 ownership contract) and must NOT free it. Locks j.mu internally;
+// BuildJSContext's call sites do not hold it (the actionShim pattern).
+// The Go-side abort state is registered (or reused — the ctx.signal and
+// tool-execute arg-3 facades share it for the same run ctx) BEFORE the eval,
+// so the facade's getter and addEventListener can resolve it by id.
+func (j *JSRuntime) buildJSSignal(sig context.Context) *qjs.Value {
+	state := j.signalStateFor(sig)
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	if j.rt == nil || j.poisoned {
+		return nil
+	}
+	var v *qjs.Value
+	_ = j.safeCall(func() error {
+		var err error
+		v, err = j.ctx.Eval("mksignal.js", qjs.Code(fmt.Sprintf(`globalThis.__piMakeSignal(%d)`, state.id)), qjs.TypeGlobal())
+		return err
+	})
+	if j.poisoned || v == nil {
+		return nil // a poisoned runtime's value is dead; Close reaps it
+	}
+	return v
 }
 
 // setFireAndForget installs fn as a JS method on obj that invokes it on its
