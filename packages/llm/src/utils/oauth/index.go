@@ -64,6 +64,18 @@ func RegisterOAuthProvider(id string) {
 	delete(oauthProviderRegistry, id)
 }
 
+// RegisterOAuthProviderObject registers a provider OBJECT — the TS
+// registerOAuthProvider(provider) (ai/src/utils/oauth/index.ts:54-56), which
+// extensions drive via pi.registerProvider's `oauth` config (model-registry
+// ts:857-864 forces id = provider name). Overwrites any existing entry —
+// including a builtin's, which is TS-faithful. RegisterOAuthProvider(id)
+// above keeps its restore-builtin-or-delete semantics for its other callers.
+func RegisterOAuthProviderObject(p OAuthProviderInterface) {
+	registryMu.Lock()
+	defer registryMu.Unlock()
+	oauthProviderRegistry[p.ID()] = p
+}
+
 func ResetOAuthProviders() {
 	registryMu.Lock()
 	defer registryMu.Unlock()

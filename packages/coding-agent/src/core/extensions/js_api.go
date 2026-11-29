@@ -276,6 +276,18 @@ func BuildJSAPI(jrt *JSRuntime, extension *Extension, runtime *ExtensionRuntime,
 		if err != nil {
 			return nil, fmt.Errorf("pi.registerProvider: %w", err)
 		}
+		// F3: an `oauth` object carries login functions — they cannot survive
+		// the JSON bridge (function props are dropped), so pin them and hand
+		// Go the handles. Runs inside the factory's Eval (j.mu held —
+		// pinCallable's contract). OAuth counts as present iff the object
+		// carries a login function (the minimum usable registry shape); a
+		// functionless oauth object (JSON configs) must not leak through as a
+		// leftover map — nil it (TS would throw at login time).
+		if h := jrt.pinOAuthHandles(name, args[1]); h != nil {
+			cfg.OAuth = h
+		} else {
+			cfg.OAuth = nil
+		}
 		api.RegisterProvider(name, cfg)
 		return ctx.NewUndefined(), nil
 	})
@@ -556,6 +568,62 @@ func jsProviderConfigToGo(v *qjs.Value) (*ProviderConfig, error) {
 		return nil, err
 	}
 	return &cfg, nil
+}
+
+// pinOAuthHandles extracts a JS provider config's `oauth` object (F3) and
+// pins its functions into the runtime holder, returning the handles Go
+// needs to drive the flow. nil when the config carries no usable oauth
+// object (absent, not an object, or no login function — the minimum usable
+// registry shape). Caller must hold j.mu (runs inside the factory's Eval —
+// pinCallable's contract). GetPropertyStr hands back one reference per read;
+// freeing after the read is correct (the get→Free idiom — the set would be
+// the consuming one).
+func (j *JSRuntime) pinOAuthHandles(providerID string, config *qjs.Value) *JSOAuthHandles {
+	if config == nil || !config.IsObject() {
+		return nil
+	}
+	oa := config.GetPropertyStr("oauth")
+	if oa == nil || !oa.IsObject() {
+		if oa != nil {
+			oa.Free()
+		}
+		return nil
+	}
+	h := &JSOAuthHandles{ProviderID: providerID}
+	if nv := oa.GetPropertyStr("name"); nv != nil {
+		if !nv.IsUndefined() {
+			h.Name = nv.String()
+		}
+		nv.Free()
+	}
+	if uv := oa.GetPropertyStr("usesCallbackServer"); uv != nil {
+		h.UsesCallbackServer = uv.IsBool() && uv.Bool()
+		uv.Free()
+	}
+	pin := func(prop string) int64 {
+		fv := oa.GetPropertyStr(prop)
+		if fv == nil {
+			return 0
+		}
+		var handle int64
+		if fv.IsFunction() {
+			handle, _ = j.pinCallable(fv)
+		}
+		fv.Free()
+		return handle
+	}
+	h.LoginHandle = pin("login")
+	if h.LoginHandle == 0 {
+		// No login fn → not a usable oauth provider (the JSON round-trip's
+		// name/usesCallbackServer leftovers stay dropped with the object).
+		oa.Free()
+		return nil
+	}
+	h.RefreshHandle = pin("refreshToken")
+	h.GetApiKeyHandle = pin("getApiKey")
+	h.ModifyModelsHandle = pin("modifyModels")
+	oa.Free()
+	return h
 }
 
 // jsValueToGo converts a qjs Value to a Go any via JSON. Used for free-form

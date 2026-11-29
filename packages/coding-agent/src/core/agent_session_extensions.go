@@ -86,28 +86,28 @@ func (s *AgentSession) emitExtensionEvent(event sdk.AgentEvent) {
 
 	case sdk.EventToolExecutionStart:
 		s.extensionRunner.Emit(ctx, map[string]any{
-			"type":      "tool_execution_start",
+			"type":       "tool_execution_start",
 			"toolCallId": e.ToolCallID,
-			"toolName":  e.ToolName,
-			"args":      e.Args,
+			"toolName":   e.ToolName,
+			"args":       e.Args,
 		})
 
 	case sdk.EventToolExecutionUpdate:
 		s.extensionRunner.Emit(ctx, map[string]any{
-			"type":        "tool_execution_update",
-			"toolCallId":  e.ToolCallID,
-			"toolName":    e.ToolName,
-			"args":        e.Args,
+			"type":          "tool_execution_update",
+			"toolCallId":    e.ToolCallID,
+			"toolName":      e.ToolName,
+			"args":          e.Args,
 			"partialResult": e.PartialResult,
 		})
 
 	case sdk.EventToolExecutionEnd:
 		s.extensionRunner.Emit(ctx, map[string]any{
-			"type":      "tool_execution_end",
+			"type":       "tool_execution_end",
 			"toolCallId": e.ToolCallID,
-			"toolName":  e.ToolName,
-			"result":    e.Result,
-			"isError":   e.IsError,
+			"toolName":   e.ToolName,
+			"result":     e.Result,
+			"isError":    e.IsError,
 		})
 	}
 }
@@ -217,9 +217,9 @@ func (s *AgentSession) buildExtensionResourcePaths(entries []extensions.PathWith
 		result = append(result, PathEntry{
 			Path: entry.Path,
 			Metadata: PathMetadata{
-				Source: source,
-				Scope:  "temporary",
-				Origin: "top-level",
+				Source:  source,
+				Scope:   "temporary",
+				Origin:  "top-level",
 				BaseDir: baseDir,
 			},
 		})
@@ -323,10 +323,10 @@ func (s *AgentSession) bindExtensionCore(runner *extensions.ExtensionRunner) {
 	// awaited from inside a JS bridge call (which holds the qjs mutex) a
 	// nested extension emit would deadlock.
 	contextActions := &extensions.ExtensionContextActions{
-		GetModel: func() any { return s.GetModel() },
-		GetSignal: func() context.Context { return s.Agent.Signal() },
-		IsIdle:   func() bool { return !s.Agent.IsStreaming() },
-		Abort:    func() { s.Abort() },
+		GetModel:           func() any { return s.GetModel() },
+		GetSignal:          func() context.Context { return s.Agent.Signal() },
+		IsIdle:             func() bool { return !s.Agent.IsStreaming() },
+		Abort:              func() { s.Abort() },
 		HasPendingMessages: func() bool { return s.Agent.HasQueuedMessages() },
 		Shutdown: func() {
 			if s.extensionShutdownHandler != nil {
@@ -357,7 +357,18 @@ func (s *AgentSession) bindExtensionCore(runner *extensions.ExtensionRunner) {
 		UnregisterProvider func(name string)
 	}{
 		RegisterProvider: func(name string, config *extensions.ProviderConfig) {
-			_ = s.modelRegistry.RegisterProvider(name, providerConfigToInput(config))
+			input := providerConfigToInput(config)
+			// F3: a JS-registered oauth object carries pinned login-function
+			// handles — convert them into the registry's delegating
+			// OAuthProviderConfig (the bridged login/refresh/getApiKey flow).
+			// The runtime resolves late-bound so post-bind registrations see
+			// the live runtime.
+			if h, ok := config.OAuth.(*extensions.JSOAuthHandles); ok {
+				if jr := s.extensionJSRuntime(); jr != nil {
+					input.OAuth = bridgedOAuthConfig(name, h, jr)
+				}
+			}
+			_ = s.modelRegistry.RegisterProvider(name, input)
 		},
 		UnregisterProvider: func(name string) {
 			s.modelRegistry.UnregisterProvider(name)
@@ -654,10 +665,10 @@ func buildAgentToolFromDefinition(name string, entry ToolDefinitionEntry, ctxFac
 	}
 
 	return sdk.AgentTool[any]{
-		Name:        name,
-		Label:       entry.Definition.Label,
-		Description: entry.Definition.Description,
-		Parameters:  params,
+		Name:             name,
+		Label:            entry.Definition.Label,
+		Description:      entry.Definition.Description,
+		Parameters:       params,
 		PrepareArguments: entry.Definition.PrepareArguments,
 		Execute: func(toolCallID string, params any, signal context.Context, onUpdate sdk.AgentToolUpdateCallback[any]) (sdk.AgentToolResult[any], error) {
 			// Prefer the streaming form (TS execute's onUpdate param) and forward

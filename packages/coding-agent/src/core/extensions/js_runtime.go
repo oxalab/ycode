@@ -106,6 +106,19 @@ type JSRuntime struct {
 	signalStatesByID map[int64]*jsSignalState
 	signalStatesMu   sync.Mutex
 	nextSignalID     int64
+
+	// --- F3: bridged oauth calls (the reverse-invocation contract) ---
+	// Go fires a pinned JS login/refresh fn inside ONE short fresh Eval (the
+	// begin eval runs only the fn's synchronous prefix — its awaits pend as
+	// promises), then the runtime goes idle while the Go caller (login
+	// dialog) blocks for minutes in its own goroutine. Callback promises
+	// (onPrompt/onSelect/onManualCodeInput) are settled via fresh Evals
+	// (SettleOAuthWait — the completeAction shape); the final credentials
+	// arrive through the fn's promise .then bridging to __piCallDone. The
+	// JS thread never parks for the flow's duration.
+	pendingOAuthCalls   map[int64]*pendingOAuthCall
+	pendingOAuthCallsMu sync.Mutex
+	nextOAuthCallID     int64
 }
 
 // jsActionRequest is one deferred ctx-action invocation enqueued by the JS
@@ -170,7 +183,8 @@ func NewJSRuntime() (*JSRuntime, error) {
 // corrupts the handle table). Just reap the runtime. Recover defensively in
 // case Close trips on a poisoned runtime.
 func (j *JSRuntime) Close() {
-	j.closeOnce.Do(func() { close(j.quit) }) // stop the action dispatcher
+	j.closeOnce.Do(func() { close(j.quit) })      // stop the action dispatcher
+	j.abortPendingOAuthCalls("JS runtime closed") // F3: no caller blocks forever on a dead runtime
 	j.mu.Lock()
 	defer j.mu.Unlock()
 	defer func() { _ = recover() }()
@@ -259,6 +273,46 @@ func (j *JSRuntime) installMinimalShims() error {
 			id = int64(args[0].Int32())
 		}
 		j.signalWatch(id)
+		return c.NewUndefined(), nil
+	})
+	// __piLoginNotify(callId, kind, payloadJSON): the JS login fn reporting a
+	// flow event (onAuth/onPrompt/onProgress/onSelect/onManualCodeInput) to
+	// the Go caller (F3). Same contract as __piSubmitAction: never blocks
+	// (buffered channel + non-blocking send), touches nothing but its args.
+	setFuncNoLeak(c, "__piLoginNotify", func(t *qjs.This) (*qjs.Value, error) {
+		args := t.Args()
+		var callID int64
+		var kind, payload string
+		if len(args) > 0 {
+			callID = int64(args[0].Int32())
+		}
+		if len(args) > 1 {
+			kind = args[1].String()
+		}
+		if len(args) > 2 {
+			payload = args[2].String()
+		}
+		j.notifyOAuthCall(callID, kind, payload)
+		return c.NewUndefined(), nil
+	})
+	// __piCallDone(callId, ok, payloadJSON): the pinned login/refresh fn's
+	// promise settled — credentials JSON on ok, an error message otherwise
+	// (F3). Delivers once and removes the pending call.
+	setFuncNoLeak(c, "__piCallDone", func(t *qjs.This) (*qjs.Value, error) {
+		args := t.Args()
+		var callID int64
+		var ok bool
+		var payload string
+		if len(args) > 0 {
+			callID = int64(args[0].Int32())
+		}
+		if len(args) > 1 {
+			ok = args[1].Bool()
+		}
+		if len(args) > 2 {
+			payload = args[2].String()
+		}
+		j.finishOAuthCall(callID, ok, payload)
 		return c.NewUndefined(), nil
 	})
 	// Build the Go-owned holder object. We keep a Go reference (j.holder) so
@@ -407,6 +461,98 @@ func (j *JSRuntime) installMinimalShims() error {
 				if (l.once) { listeners.splice(i, 1); } else { i++; }
 				try { l.fn(); } catch (e) { }
 			}
+			return undefined;
+		};
+	})();`), qjs.TypeGlobal())
+	if err != nil {
+		return err
+	}
+	// OAuth-bridge globals (F3): the reverse-invocation contract. Go fires a
+	// pinned JS login/refresh fn through __piBeginCall inside ONE short Eval
+	// (only the fn's synchronous prefix runs — its awaits pend as promises;
+	// the eval's completion value is the string "started", NEVER a promise —
+	// a promise completion value would make QJS_Eval js_std_await it while
+	// j.mu is held, the F2 deadlock). The flow's host waits
+	// (onPrompt/onSelect/onManualCodeInput) are plain JS promises registered
+	// in __piPendingWaits and settled later from fresh Evals
+	// (__piSettleWait — the __piCompleteAction shape; the settle eval's job
+	// pump runs the login fn's continuation). The final credentials arrive
+	// through the fn's promise .then bridging to __piCallDone (a Go SetFunc).
+	// The JS thread never parks for the flow's duration. A separate, small
+	// Eval keeps the four bootstrap scripts independent.
+	_, err = j.ctx.Eval("oauth.js", qjs.Code(`(function(){
+		globalThis.__piPendingWaits = {};
+		globalThis.__piMakeLoginCallbacks = function (callId) {
+			return {
+				signal: globalThis.__oauth_signal,
+				onAuth: function (info) {
+					globalThis.__piLoginNotify(callId, "auth", JSON.stringify(info || {}));
+					return undefined;
+				},
+				onProgress: function (message) {
+					globalThis.__piLoginNotify(callId, "progress", JSON.stringify({ message: String(message) }));
+					return undefined;
+				},
+				onPrompt: function (prompt) {
+					return new Promise(function (resolve, reject) {
+						globalThis.__piPendingWaits[callId].push({ kind: "prompt", resolve: resolve, reject: reject });
+						globalThis.__piLoginNotify(callId, "prompt", JSON.stringify(prompt || {}));
+					});
+				},
+				onSelect: function (prompt) {
+					return new Promise(function (resolve, reject) {
+						globalThis.__piPendingWaits[callId].push({ kind: "select", resolve: resolve, reject: reject });
+						globalThis.__piLoginNotify(callId, "select", JSON.stringify(prompt || {}));
+					});
+				},
+				onManualCodeInput: function () {
+					return new Promise(function (resolve, reject) {
+						globalThis.__piPendingWaits[callId].push({ kind: "manual", resolve: resolve, reject: reject });
+						globalThis.__piLoginNotify(callId, "manual", JSON.stringify({}));
+					});
+				},
+			};
+		};
+		// __piBeginCall(callId, handle, credJSONOrNull): fire the pinned fn.
+		// login(callbacks) or refreshToken(cred) — the sync prefix runs here;
+		// the returned promise's .then bridges the eventual settlement to
+		// __piCallDone. The .then microjobs pump during this eval's drain
+		// (already-resolved results) or during the settle evals.
+		globalThis.__piBeginCall = function (callId, handle, credJSON) {
+			globalThis.__piPendingWaits[callId] = [];
+			var fn = globalThis.__piHolder[handle];
+			if (typeof fn !== "function") {
+				delete globalThis.__piPendingWaits[callId];
+				globalThis.__piCallDone(callId, false, "oauth fn for call " + callId + " is not a function (handle " + handle + ")");
+				return "started";
+			}
+			var p;
+			if (credJSON === null || credJSON === undefined) {
+				p = fn(globalThis.__piMakeLoginCallbacks(callId));
+			} else {
+				p = fn(JSON.parse(credJSON));
+			}
+			p.then(function (result) {
+					globalThis.__piCallDone(callId, true, JSON.stringify(result === undefined ? null : result));
+				}, function (err) {
+					globalThis.__piCallDone(callId, false, err && err.message ? err.message : String(err));
+				});
+			return "started";
+		};
+		// __piSettleWait(callId, ok, value): FIFO — the Go dialog handles
+		// one prompt at a time (the TS dialog serializes identically). Every
+		// wait resolves a plain STRING (the typed answer / pasted URL /
+		// option id — TS onPrompt/onManualCodeInput/onSelect all resolve
+		// strings), so no JSON parsing here: value arrives as the decoded
+		// JS string and rejection carries it as the error message. The
+		// resolution schedules the login fn's continuation as a microjob;
+		// this eval's drain runs it.
+		globalThis.__piSettleWait = function (callId, ok, value) {
+			var waits = globalThis.__piPendingWaits[callId];
+			if (!waits || waits.length === 0) return undefined;
+			var w = waits.shift();
+			if (ok) { w.resolve(value); }
+			else { w.reject(new Error(value)); }
 			return undefined;
 		};
 	})();`), qjs.TypeGlobal())

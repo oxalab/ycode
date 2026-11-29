@@ -38,15 +38,15 @@ type ResolvedRequestAuth struct {
 }
 
 type ModelOverride struct {
-	Name            string
-	Reasoning       bool
+	Name             string
+	Reasoning        bool
 	ThinkingLevelMap map[string]string
-	Input           []string
-	Cost            *llm.ModelCost
-	ContextWindow   int
-	MaxTokens       int
-	Headers         map[string]string
-	Compat          json.RawMessage
+	Input            []string
+	Cost             *llm.ModelCost
+	ContextWindow    int
+	MaxTokens        int
+	Headers          map[string]string
+	Compat           json.RawMessage
 }
 
 type ProviderConfigInput struct {
@@ -62,26 +62,100 @@ type ProviderConfigInput struct {
 }
 
 type OAuthProviderConfig struct {
-	Name          string
-	Login         func(ctx context.Context, callbacks oauth.OAuthLoginCallbacks) (*oauth.OAuthCredentials, error)
-	RefreshTokens func(ctx context.Context, creds oauth.OAuthCredentials) (*oauth.OAuthCredentials, error)
-	GetApiKey     func(creds oauth.OAuthCredentials) string
-	ModifyModels  func(models []*llm.Model[llm.Api], creds AuthCredential) []*llm.Model[llm.Api]
+	Name               string
+	UsesCallbackServer bool
+	Login              func(ctx context.Context, callbacks oauth.OAuthLoginCallbacks) (*oauth.OAuthCredentials, error)
+	RefreshTokens      func(ctx context.Context, creds oauth.OAuthCredentials) (*oauth.OAuthCredentials, error)
+	GetApiKey          func(creds oauth.OAuthCredentials) string
+	ModifyModels       func(models []*llm.Model[llm.Api], creds AuthCredential) []*llm.Model[llm.Api]
 }
 
+// oauthProviderAdapter implements oauth.OAuthProviderInterface over an
+// OAuthProviderConfig's func fields — the F3 bridge between the registry's
+// generic Login/Refresh/GetApiKey flow and a JS extension's login functions
+// (the funcs themselves delegate to the extensions runtime; builtins keep
+// their direct impls and never go through this adapter).
+type oauthProviderAdapter struct {
+	id  string
+	cfg *OAuthProviderConfig
+}
+
+func (a *oauthProviderAdapter) ID() string   { return a.id }
+func (a *oauthProviderAdapter) Name() string { return a.cfg.Name }
+
+func (a *oauthProviderAdapter) Login(ctx context.Context, callbacks oauth.OAuthLoginCallbacks) (oauth.OAuthCredentials, error) {
+	if a.cfg.Login == nil {
+		return oauth.OAuthCredentials{}, fmt.Errorf("provider %s: no login implementation", a.id)
+	}
+	creds, err := a.cfg.Login(ctx, callbacks)
+	if err != nil {
+		return oauth.OAuthCredentials{}, err
+	}
+	if creds == nil {
+		return oauth.OAuthCredentials{}, fmt.Errorf("provider %s: login returned no credentials", a.id)
+	}
+	return *creds, nil
+}
+
+func (a *oauthProviderAdapter) RefreshTokens(ctx context.Context, credentials oauth.OAuthCredentials) (oauth.OAuthCredentials, error) {
+	if a.cfg.RefreshTokens == nil {
+		return oauth.OAuthCredentials{}, fmt.Errorf("provider %s: no refreshToken implementation", a.id)
+	}
+	creds, err := a.cfg.RefreshTokens(ctx, credentials)
+	if err != nil {
+		return oauth.OAuthCredentials{}, err
+	}
+	if creds == nil {
+		return oauth.OAuthCredentials{}, fmt.Errorf("provider %s: refreshToken returned no credentials", a.id)
+	}
+	return *creds, nil
+}
+
+func (a *oauthProviderAdapter) GetApiKey(credentials oauth.OAuthCredentials) string {
+	if a.cfg.GetApiKey == nil {
+		return ""
+	}
+	return a.cfg.GetApiKey(credentials)
+}
+
+func (a *oauthProviderAdapter) UsesCallbackServer() bool { return a.cfg.UsesCallbackServer }
+
+func (a *oauthProviderAdapter) ModifyModels(models []llm.Model[llm.Api], credentials oauth.OAuthCredentials) []llm.Model[llm.Api] {
+	if a.cfg.ModifyModels == nil {
+		return models // TS: modifyModels is optional — identity
+	}
+	// The func-field shape takes core AuthCredential values; convert.
+	cred := AuthCredential{Type: "oauth", Refresh: credentials.Refresh, Access: credentials.Access, Expires: credentials.Expires, Extra: credentials.Extra}
+	ptrs := make([]*llm.Model[llm.Api], len(models))
+	for i := range models {
+		ptrs[i] = &models[i]
+	}
+	out := a.cfg.ModifyModels(ptrs, cred)
+	if out == nil {
+		return models
+	}
+	vals := make([]llm.Model[llm.Api], len(out))
+	for i, m := range out {
+		vals[i] = *m
+	}
+	return vals
+}
+
+var _ oauth.OAuthProviderInterface = (*oauthProviderAdapter)(nil)
+
 type ProviderModelDef struct {
-	ID              string
-	Name            string
-	Api             string
-	BaseURL         string
-	Reasoning       bool
+	ID               string
+	Name             string
+	Api              string
+	BaseURL          string
+	Reasoning        bool
 	ThinkingLevelMap map[string]string
-	Input           []string
-	Cost            *llm.ModelCost
-	ContextWindow   int
-	MaxTokens       int
-	Headers         map[string]string
-	Compat          json.RawMessage
+	Input            []string
+	Cost             *llm.ModelCost
+	ContextWindow    int
+	MaxTokens        int
+	Headers          map[string]string
+	Compat           json.RawMessage
 }
 
 type customModelsResult struct {
@@ -101,14 +175,14 @@ func emptyCustomModelsResult(err string) *customModelsResult {
 }
 
 type ModelRegistry struct {
-	authStorage              *AuthStorage
-	modelsJsonPath           string
-	models                   []*llm.Model[llm.Api]
-	providerRequestConfigs   map[string]*ProviderRequestConfig
-	modelRequestHeaders      map[string]map[string]string
-	registeredProviders      map[string]*ProviderConfigInput
-	loadError                string
-	mu                       sync.RWMutex
+	authStorage            *AuthStorage
+	modelsJsonPath         string
+	models                 []*llm.Model[llm.Api]
+	providerRequestConfigs map[string]*ProviderRequestConfig
+	modelRequestHeaders    map[string]map[string]string
+	registeredProviders    map[string]*ProviderConfigInput
+	loadError              string
+	mu                     sync.RWMutex
 }
 
 func NewModelRegistry(authStorage *AuthStorage, modelsJsonPath string) *ModelRegistry {
@@ -381,42 +455,42 @@ func (mr *ModelRegistry) loadCustomModels(modelsJsonPath string) *customModelsRe
 }
 
 type providerConfig struct {
-	Name           string                  `json:"name,omitempty"`
-	BaseURL        string                  `json:"baseUrl,omitempty"`
-	ApiKey         string                  `json:"apiKey,omitempty"`
-	Api            string                  `json:"api,omitempty"`
-	Headers        map[string]string       `json:"headers,omitempty"`
-	Compat         json.RawMessage         `json:"compat,omitempty"`
-	AuthHeader     bool                    `json:"authHeader,omitempty"`
-	Models         []modelDefinition       `json:"models,omitempty"`
+	Name           string                       `json:"name,omitempty"`
+	BaseURL        string                       `json:"baseUrl,omitempty"`
+	ApiKey         string                       `json:"apiKey,omitempty"`
+	Api            string                       `json:"api,omitempty"`
+	Headers        map[string]string            `json:"headers,omitempty"`
+	Compat         json.RawMessage              `json:"compat,omitempty"`
+	AuthHeader     bool                         `json:"authHeader,omitempty"`
+	Models         []modelDefinition            `json:"models,omitempty"`
 	ModelOverrides map[string]*modelOverrideDef `json:"modelOverrides,omitempty"`
 }
 
 type modelDefinition struct {
-	ID              string            `json:"id"`
-	Name            string            `json:"name,omitempty"`
-	Api             string            `json:"api,omitempty"`
-	BaseURL         string            `json:"baseUrl,omitempty"`
-	Reasoning       bool              `json:"reasoning,omitempty"`
+	ID               string            `json:"id"`
+	Name             string            `json:"name,omitempty"`
+	Api              string            `json:"api,omitempty"`
+	BaseURL          string            `json:"baseUrl,omitempty"`
+	Reasoning        bool              `json:"reasoning,omitempty"`
 	ThinkingLevelMap map[string]string `json:"thinkingLevelMap,omitempty"`
-	Input           []string          `json:"input,omitempty"`
-	Cost            *llm.ModelCost    `json:"cost,omitempty"`
-	ContextWindow   int               `json:"contextWindow,omitempty"`
-	MaxTokens       int               `json:"maxTokens,omitempty"`
-	Headers         map[string]string `json:"headers,omitempty"`
-	Compat          json.RawMessage   `json:"compat,omitempty"`
+	Input            []string          `json:"input,omitempty"`
+	Cost             *llm.ModelCost    `json:"cost,omitempty"`
+	ContextWindow    int               `json:"contextWindow,omitempty"`
+	MaxTokens        int               `json:"maxTokens,omitempty"`
+	Headers          map[string]string `json:"headers,omitempty"`
+	Compat           json.RawMessage   `json:"compat,omitempty"`
 }
 
 type modelOverrideDef struct {
-	Name            string            `json:"name,omitempty"`
-	Reasoning       bool              `json:"reasoning,omitempty"`
+	Name             string            `json:"name,omitempty"`
+	Reasoning        bool              `json:"reasoning,omitempty"`
 	ThinkingLevelMap map[string]string `json:"thinkingLevelMap,omitempty"`
-	Input           []string          `json:"input,omitempty"`
-	Cost            *llm.ModelCost    `json:"cost,omitempty"`
-	ContextWindow   int               `json:"contextWindow,omitempty"`
-	MaxTokens       int               `json:"maxTokens,omitempty"`
-	Headers         map[string]string `json:"headers,omitempty"`
-	Compat          json.RawMessage   `json:"compat,omitempty"`
+	Input            []string          `json:"input,omitempty"`
+	Cost             *llm.ModelCost    `json:"cost,omitempty"`
+	ContextWindow    int               `json:"contextWindow,omitempty"`
+	MaxTokens        int               `json:"maxTokens,omitempty"`
+	Headers          map[string]string `json:"headers,omitempty"`
+	Compat           json.RawMessage   `json:"compat,omitempty"`
 }
 
 type modelsConfig struct {
@@ -970,7 +1044,15 @@ func (mr *ModelRegistry) validateProviderConfig(providerName string, config *Pro
 
 func (mr *ModelRegistry) applyProviderConfig(providerName string, config *ProviderConfigInput) {
 	if config.OAuth != nil {
-		oauth.RegisterOAuthProvider(providerName)
+		// F3: TS registers the provider OBJECT (model-registry.ts:857-864 —
+		// id forced to the provider name). The old RegisterOAuthProvider(id)
+		// call here DELETED non-builtin registry entries (its restore-builtin-
+		// or-delete semantics) — the inverse of TS — so a bridged provider
+		// made /login fail "unknown OAuth provider". The adapter delegates to
+		// the config's func fields (the JS-runtime bridge for extensions;
+		// TS-faithfully overwrites a builtin entry when config.OAuth targets
+		// a builtin id).
+		oauth.RegisterOAuthProviderObject(&oauthProviderAdapter{id: providerName, cfg: config.OAuth})
 	}
 
 	mr.storeProviderRequestConfig(providerName, &providerConfig{
