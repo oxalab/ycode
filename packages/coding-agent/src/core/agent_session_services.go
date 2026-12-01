@@ -15,59 +15,66 @@ import (
 type AgentSessionRuntimeDiagnosticType string
 
 const (
-	DiagnosticInfo 	AgentSessionRuntimeDiagnosticType = "string"
+	DiagnosticInfo    AgentSessionRuntimeDiagnosticType = "string"
 	DiagnosticWarning AgentSessionRuntimeDiagnosticType = "warning"
-	DiagnosticError AgentSessionRuntimeDiagnosticType = "error"
+	DiagnosticError   AgentSessionRuntimeDiagnosticType = "error"
 )
 
 type AgentSessionRuntimeDiagnostic struct {
-	Type 	AgentSessionRuntimeDiagnosticType `json:"type"`
-	Message string 							  `json:"message"`
+	Type    AgentSessionRuntimeDiagnosticType `json:"type"`
+	Message string                            `json:"message"`
 }
 
-/* CreateAgentSessionServiceOptions: Configures cwd-bound runtime services.
- CLI-provided resource paths should be resolved to absolute paths before
- reaching this function - later switches will not reinterpret them. */
+/*
+CreateAgentSessionServiceOptions: Configures cwd-bound runtime services.
+CLI-provided resource paths should be resolved to absolute paths before
+reaching this function - later switches will not reinterpret them.
+*/
 type CreateAgentSessionServicesOptions struct {
-	Cwd 		string
-	AgentDir 	string
-	AuthStorage *AuthStorage
-	SettingsManager *SettingsManager
-	ModelRegistry *ModelRegistry
-	ExtensionFlagValues map[string]any
+	Cwd                   string
+	AgentDir              string
+	AuthStorage           *AuthStorage
+	SettingsManager       *SettingsManager
+	ModelRegistry         *ModelRegistry
+	ExtensionFlagValues   map[string]any
 	ResourceLoaderOptions *DefaultResourceLoaderOptions
 }
 
-/* AgentSessionServices: Bundle of cwd-bound runtime services.
-Infrastructure only - AgentSession itself is created separately. */
+/*
+	AgentSessionServices: Bundle of cwd-bound runtime services.
+
+Infrastructure only - AgentSession itself is created separately.
+*/
 type AgentSessionServices struct {
-	Cwd 			string
-	AgentDir 		string
-	AuthStorage 	*AuthStorage
+	Cwd             string
+	AgentDir        string
+	AuthStorage     *AuthStorage
 	SettingsManager *SettingsManager
-	ModelRegistry 	*ModelRegistry
-	ResourceLoader 	ResourceLoader
-	Diagnostics 	[]AgentSessionRuntimeDiagnostic
+	ModelRegistry   *ModelRegistry
+	ResourceLoader  ResourceLoader
+	Diagnostics     []AgentSessionRuntimeDiagnostic
 }
 
-/* CreateAgentSessionFromServiceOptions: Input for creating an
- AgentSession from already-created services. */
+/*
+CreateAgentSessionFromServiceOptions: Input for creating an
+AgentSession from already-created services.
+*/
 type CreateAgentSessionFromServicesOptions struct {
-	Services 		*AgentSessionServices
-	SessionManager 	*SessionManager
+	Services          *AgentSessionServices
+	SessionManager    *SessionManager
 	SessionStartEvent *extensions.SessionStartEvent
-	Model 			any // *llm.Model[llm.Api]
-	ThinkingLevel 	string
-	ScopedModels 	[]ScopedModelEntry
-	Tools 			[]string
-	NoTools 		any // "all" | "builtin"
-	CustomTools		[]extensions.ToolDefinition
+	Model             any // *llm.Model[llm.Api]
+	ThinkingLevel     string
+	ScopedModels      []ScopedModelEntry
+	Tools             []string
+	NoTools           any // "all" | "builtin"
+	CustomTools       []extensions.ToolDefinition
 }
 
 // ScopedModelEntry: One entry in the scoped-models list.
 type ScopedModelEntry struct {
-	Model 			any
-	ThinkingLevel 	string
+	Model         any
+	ThinkingLevel string
 }
 
 // CreateAgentSessionResult is defined in sdk.go (Step 1).
@@ -107,11 +114,11 @@ func applyExtensionFlagValues(
 			continue
 		}
 		diagnostics = append(diagnostics, AgentSessionRuntimeDiagnostic{
-			Type: 	DiagnosticError,
+			Type:    DiagnosticError,
 			Message: fmt.Sprintf("Extension flag \"--%s\" requires a value", name),
 		})
 	}
-	
+
 	if len(unknownFlags) > 0 {
 		suffix := "s"
 		if len(unknownFlags) == 1 {
@@ -133,8 +140,10 @@ func applyExtensionFlagValues(
 // CreateAgentSessionServices
 // ============================================================================
 
-/* CreateAgentSessionServices: Creates cwd-bound runtime services.
- Returns services plus diagnostics. Does NOT create an AgentSession. */
+/*
+CreateAgentSessionServices: Creates cwd-bound runtime services.
+Returns services plus diagnostics. Does NOT create an AgentSession.
+*/
 func CreateAgentSessionServices(opts CreateAgentSessionServicesOptions) (*AgentSessionServices, error) {
 	cwd := opts.Cwd
 	agentDir := opts.AgentDir
@@ -155,8 +164,8 @@ func CreateAgentSessionServices(opts CreateAgentSessionServicesOptions) (*AgentS
 	}
 	// Build resource loader options
 	loaderOpts := DefaultResourceLoaderOptions{
-		Cwd: 		cwd,
-		AgentDir: 	agentDir,
+		Cwd:             cwd,
+		AgentDir:        agentDir,
 		SettingsManager: settingsManager,
 	}
 	if opts.ResourceLoaderOptions != nil {
@@ -189,9 +198,15 @@ func CreateAgentSessionServices(opts CreateAgentSessionServicesOptions) (*AgentS
 	}
 	var diagnostics []AgentSessionRuntimeDiagnostic
 	extensionsResult := resourceLoader.GetExtensions()
-	// Drain pending provider registrations from extensions into the model registry
+	// Drain pending provider registrations from extensions into the model
+	// registry. The conversion is oauth-aware (providerConfigToRegistryInput):
+	// this drain runs BEFORE the session's bind flush and empties the queue,
+	// so dropping *JSOAuthHandles here silently broke every bridged provider
+	// in the real binary (the E1 finding).
+	jr, _ := extensionsResult.JSRuntime.(*extensions.JSRuntime)
 	for _, reg := range extensionsResult.Runtime.PendingProviderRegistrations {
-		if err := modelRegistry.RegisterProvider(reg.Name, providerConfigToInput(reg.Config)); err != nil {
+		input := providerConfigToRegistryInput(reg.Config, jr)
+		if err := modelRegistry.RegisterProvider(reg.Name, input); err != nil {
 			diagnostics = append(diagnostics, AgentSessionRuntimeDiagnostic{
 				Type:    DiagnosticError,
 				Message: fmt.Sprintf("Extension \"%s\" error: %s", reg.ExtensionPath, err.Error()),
@@ -203,13 +218,13 @@ func CreateAgentSessionServices(opts CreateAgentSessionServicesOptions) (*AgentS
 	diagnostics = append(diagnostics, applyExtensionFlagValues(resourceLoader, opts.ExtensionFlagValues)...)
 
 	return &AgentSessionServices{
-		Cwd: 		cwd,
-		AgentDir: 	agentDir,
-		AuthStorage: authStorage,
+		Cwd:             cwd,
+		AgentDir:        agentDir,
+		AuthStorage:     authStorage,
 		SettingsManager: settingsManager,
-		ModelRegistry: modelRegistry,
-		ResourceLoader: resourceLoader,
-		Diagnostics: diagnostics,
+		ModelRegistry:   modelRegistry,
+		ResourceLoader:  resourceLoader,
+		Diagnostics:     diagnostics,
 	}, nil
 }
 
@@ -217,8 +232,10 @@ func CreateAgentSessionServices(opts CreateAgentSessionServicesOptions) (*AgentS
 // CreateAgentSessionFromServices
 // ============================================================================
 
-/* CreateAgentSessionFromServices: Creates an AgentSession from previously created
- services. Mirrors TS createAgentSessionFromServices (agent-session-services.ts:179-198). */
+/*
+CreateAgentSessionFromServices: Creates an AgentSession from previously created
+services. Mirrors TS createAgentSessionFromServices (agent-session-services.ts:179-198).
+*/
 func CreateAgentSessionFromServices(opts CreateAgentSessionFromServicesOptions) (*CreateAgentSessionResult, error) {
 	var model *llm.Model[llm.Api]
 	if opts.Model != nil {
@@ -275,19 +292,20 @@ func CreateAgentSessionFromServices(opts CreateAgentSessionFromServicesOptions) 
 // Helpers
 // ============================================================================
 
-
-/* providerConfigToInput: Converts an extensions's ProviderConfig to the
- ProviderConfigInput expected by ModelRegistry.RegisterProvider. */
+/*
+providerConfigToInput: Converts an extensions's ProviderConfig to the
+ProviderConfigInput expected by ModelRegistry.RegisterProvider.
+*/
 func providerConfigToInput(config *extensions.ProviderConfig) *ProviderConfigInput {
 	if config == nil {
 		return nil
 	}
 	out := &ProviderConfigInput{
-		Name:      config.Name,
-		BaseURL:   config.BaseURL,
-		ApiKey:    config.ApiKey,
-		Api:       config.Api,
-		Headers:   config.Headers,
+		Name:       config.Name,
+		BaseURL:    config.BaseURL,
+		ApiKey:     config.ApiKey,
+		Api:        config.Api,
+		Headers:    config.Headers,
 		AuthHeader: config.AuthHeader,
 	}
 

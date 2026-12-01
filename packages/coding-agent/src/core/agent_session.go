@@ -26,10 +26,10 @@ type AgentSession struct {
 
 	// Event subscription state
 	unsubscribeAgent func()
-	configSubscribe    func(listener func(event sdk.AgentEvent, ctx context.Context) error) func()
-	eventListeners    []AgentSessionEventListener
-	eventListenerIDs  []uint64 // parallel to eventListeners; registration IDs for unsubscribe
-	eventListenerSeq  uint64
+	configSubscribe  func(listener func(event sdk.AgentEvent, ctx context.Context) error) func()
+	eventListeners   []AgentSessionEventListener
+	eventListenerIDs []uint64 // parallel to eventListeners; registration IDs for unsubscribe
+	eventListenerSeq uint64
 	agentEventQueue  chan func()
 	eventQueueOnce   sync.Once
 
@@ -39,22 +39,22 @@ type AgentSession struct {
 	pendingNextTurnMessages []any // CustomMessage
 
 	// Compaction state
-	compactionAbort        context.CancelFunc
-	autoCompactionAbort    context.CancelFunc
+	compactionAbort           context.CancelFunc
+	autoCompactionAbort       context.CancelFunc
 	overflowRecoveryAttempted bool
 
 	// Branch summarization state
 	branchSummaryAbort context.CancelFunc
 
 	// Retry state
-	retryMu       sync.Mutex
-	retryAttempt  int
-	retryChan     chan struct{}
-	backoffAbort  chan struct{} // per-backoff-cycle abort signal (guarded by retryMu)
+	retryMu      sync.Mutex
+	retryAttempt int
+	retryChan    chan struct{}
+	backoffAbort chan struct{} // per-backoff-cycle abort signal (guarded by retryMu)
 
 	// Bash execution state
-	bashAbortMu       sync.Mutex // guards bashAbort (touched from RPC handler goroutines)
-	bashAbort         context.CancelFunc
+	bashAbortMu         sync.Mutex // guards bashAbort (touched from RPC handler goroutines)
+	bashAbort           context.CancelFunc
 	pendingBashMessages []any // BashExecutionMessage
 
 	// Extension system
@@ -68,15 +68,15 @@ type AgentSession struct {
 	extensionErrorUnsubscriber     func()
 
 	// Resource & config
-	resourceLoader       ResourceLoader
-	customTools          []extensions.ToolDefinition
-	baseToolDefinitions  map[string]extensions.ToolDefinition
-	cwd                  string
+	resourceLoader         ResourceLoader
+	customTools            []extensions.ToolDefinition
+	baseToolDefinitions    map[string]extensions.ToolDefinition
+	cwd                    string
 	initialActiveToolNames []string
-	allowedToolNames     map[string]bool
-	baseToolsOverride    map[string]any // map of AgentTool
-	sessionStartEvent    extensions.SessionStartEvent
-	modelRegistry        *ModelRegistry
+	allowedToolNames       map[string]bool
+	baseToolsOverride      map[string]any // map of AgentTool
+	sessionStartEvent      extensions.SessionStartEvent
+	modelRegistry          *ModelRegistry
 
 	// Runtime session-replacement callbacks — injected by AgentSessionRuntime after creation
 	onNewSession    func(opts map[string]any) (map[string]bool, error)
@@ -84,9 +84,9 @@ type AgentSession struct {
 	onSwitchSession func(sessionPath string, opts map[string]any) (map[string]bool, error)
 
 	// Tool registry
-	toolRegistry        map[string]any // map of AgentTool
-	toolDefinitions     map[string]ToolDefinitionEntry
-	toolPromptSnippets  map[string]string
+	toolRegistry         map[string]any // map of AgentTool
+	toolDefinitions      map[string]ToolDefinitionEntry
+	toolPromptSnippets   map[string]string
 	toolPromptGuidelines map[string][]string
 
 	// System prompt
@@ -103,37 +103,40 @@ type AgentSession struct {
 
 func NewAgentSession(config AgentSessionConfig) *AgentSession {
 	session := &AgentSession{
-		Agent:                config.Agent,
-		SessionManager:       config.SessionManager,
-		configSubscribe:       config.SubscribeFunc,
-		SettingsManager:      config.SettingsManager,
-		scopedModels:         config.ScopedModels,
-		resourceLoader:       config.ResourceLoader,
-		customTools:          config.CustomTools,
-		cwd:                  config.Cwd,
-		modelRegistry:        config.ModelRegistry,
-		extensionRunnerRef:   config.ExtensionRunnerRef,
+		Agent:                  config.Agent,
+		SessionManager:         config.SessionManager,
+		configSubscribe:        config.SubscribeFunc,
+		SettingsManager:        config.SettingsManager,
+		scopedModels:           config.ScopedModels,
+		resourceLoader:         config.ResourceLoader,
+		customTools:            config.CustomTools,
+		cwd:                    config.Cwd,
+		modelRegistry:          config.ModelRegistry,
+		extensionRunnerRef:     config.ExtensionRunnerRef,
 		initialActiveToolNames: config.InitialActiveToolNames,
-		allowedToolNames:     makeMapSet(config.AllowedToolNames),
-		baseToolsOverride:    nil, // TODO: wire from config
-		sessionStartEvent:    derefOr(config.SessionStartEvent, extensions.SessionStartEvent{
+		allowedToolNames:       makeMapSet(config.AllowedToolNames),
+		baseToolsOverride:      nil, // TODO: wire from config
+		sessionStartEvent: derefOr(config.SessionStartEvent, extensions.SessionStartEvent{
+			// Type MUST be set: the runner dispatches on eventMap["type"] — an
+			// empty Type silently dropped the fresh-session session_start (E1).
+			Type:   "session_start",
 			Reason: "startup",
 		}),
-		agentEventQueue:    make(chan func(), 256),
+		agentEventQueue: make(chan func(), 256),
 		// retryChan starts nil (TS: _retryPromise starts undefined). It is
 		// created when a retry chain starts and cleared only when the whole
 		// chain settles (success / retries exhausted / abort) — mirroring the
 		// _retryPromise span. Buffering a token at construction caused every
 		// retry wait to consume a stale token and self-cancel.
-		retryChan:          nil,
-		baseToolDefinitions: make(map[string]extensions.ToolDefinition),
-		toolRegistry:       make(map[string]any),
-		toolDefinitions:    make(map[string]ToolDefinitionEntry),
-		toolPromptSnippets: make(map[string]string),
+		retryChan:            nil,
+		baseToolDefinitions:  make(map[string]extensions.ToolDefinition),
+		toolRegistry:         make(map[string]any),
+		toolDefinitions:      make(map[string]ToolDefinitionEntry),
+		toolPromptSnippets:   make(map[string]string),
 		toolPromptGuidelines: make(map[string][]string),
-		onNewSession:    config.OnNewSession,
-		onFork:          config.OnFork,
-		onSwitchSession: config.OnSwitchSession,
+		onNewSession:         config.OnNewSession,
+		onFork:               config.OnFork,
+		onSwitchSession:      config.OnSwitchSession,
 	}
 
 	// Start event processing goroutine
@@ -257,7 +260,7 @@ func (s *AgentSession) processAgentEvent(event sdk.AgentEvent) {
 					s.retryMu.Lock()
 					if s.retryAttempt > 0 {
 						s.emit(AgentSessionEvent{
-							EventType:   "auto_retry_end",
+							EventType:    "auto_retry_end",
 							RetrySuccess: true,
 							RetryAttempt: s.retryAttempt,
 						})
@@ -525,7 +528,6 @@ func (s *AgentSession) GetSessionID() string {
 	return s.SessionManager.GetSessionID()
 }
 
-
 func (s *AgentSession) GetScopedModels() []ScopedModelEntry {
 	return s.scopedModels
 }
@@ -694,4 +696,3 @@ func agentEventToSessionEvent(event sdk.AgentEvent) AgentSessionEvent {
 		return AgentSessionEvent{EventType: "unknown"}
 	}
 }
-

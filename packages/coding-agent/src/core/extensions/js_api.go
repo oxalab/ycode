@@ -220,7 +220,7 @@ func BuildJSAPI(jrt *JSRuntime, extension *Extension, runtime *ExtensionRuntime,
 			ty.Free()
 		}
 		if dv := opts.GetPropertyStr("default"); dv != nil {
-			f.Default = jsValueToGo(dv)
+			f.Default = jrt.jsValueToGo(dv)
 			dv.Free()
 		}
 		api.RegisterFlag(f)
@@ -272,7 +272,7 @@ func BuildJSAPI(jrt *JSRuntime, extension *Extension, runtime *ExtensionRuntime,
 			return ctx.NewUndefined(), nil
 		}
 		name := args[0].String()
-		cfg, err := jsProviderConfigToGo(args[1])
+		cfg, err := jsProviderConfigToGo(jrt, args[1])
 		if err != nil {
 			return nil, fmt.Errorf("pi.registerProvider: %w", err)
 		}
@@ -316,7 +316,7 @@ func BuildJSAPI(jrt *JSRuntime, extension *Extension, runtime *ExtensionRuntime,
 		if len(args) < 1 {
 			return ctx.NewUndefined(), nil
 		}
-		msg := jsValueToGo(args[0])
+		msg := jrt.jsValueToGo(args[0])
 		_ = api.SendMessage(msg)
 		return ctx.NewUndefined(), nil
 	})
@@ -333,7 +333,7 @@ func BuildJSAPI(jrt *JSRuntime, extension *Extension, runtime *ExtensionRuntime,
 		text := args[0].String()
 		var images []any
 		if len(args) > 1 && args[1].IsObject() {
-			images = jsValueToGo(args[1]).([]any)
+			images = jrt.jsValueToGo(args[1]).([]any)
 		}
 		_ = api.SendUserMessage(text, images)
 		return ctx.NewUndefined(), nil
@@ -374,7 +374,7 @@ func BuildJSAPI(jrt *JSRuntime, extension *Extension, runtime *ExtensionRuntime,
 		var argList []string
 		argsOK := false
 		if len(args) > 1 {
-			if list, ok := jsValueToGo(args[1]).([]any); ok {
+			if list, ok := jrt.jsValueToGo(args[1]).([]any); ok {
 				argsOK = true
 				for _, it := range list {
 					argList = append(argList, fmt.Sprint(it))
@@ -386,7 +386,7 @@ func BuildJSAPI(jrt *JSRuntime, extension *Extension, runtime *ExtensionRuntime,
 		preAborted := false
 		var abortCtx context.Context
 		if len(args) > 2 {
-			if om, ok := jsValueToGo(args[2]).(map[string]any); ok {
+			if om, ok := jrt.jsValueToGo(args[2]).(map[string]any); ok {
 				if tv, ok := om["timeout"].(float64); ok && tv > 0 {
 					timeout = int64(tv)
 				}
@@ -474,36 +474,52 @@ func setMethod(ctx *qjs.Context, obj *qjs.Value, name, globalFn string) error {
 // The `execute` function (if present) is pinned and wrapped as a Go closure.
 func jsToolDefToGo(v *qjs.Value, jrt *JSRuntime) (*ToolDefinition, error) {
 	def := &ToolDefinition{}
+	// Every string prop is guarded with IsString: the binding's String()
+	// renders a JS `undefined` as the literal text "undefined" (an absent
+	// optional prop then poisons the def — "promptSnippet: undefined" leaked
+	// into the system prompt's tool list until the E1 live-binary e2e caught
+	// it). Read defs as strings only.
 	if n := v.GetPropertyStr("name"); n != nil {
-		def.Name = n.String()
+		if n.IsString() {
+			def.Name = n.String()
+		}
 		n.Free()
 	}
 	if l := v.GetPropertyStr("label"); l != nil {
-		def.Label = l.String()
+		if l.IsString() {
+			def.Label = l.String()
+		}
 		l.Free()
 	}
 	if d := v.GetPropertyStr("description"); d != nil {
-		def.Description = d.String()
+		if d.IsString() {
+			def.Description = d.String()
+		}
 		d.Free()
 	}
 	if s := v.GetPropertyStr("promptSnippet"); s != nil {
-		def.PromptSnippet = s.String()
+		if s.IsString() {
+			def.PromptSnippet = s.String()
+		}
 		s.Free()
 	}
 	if pg := v.GetPropertyStr("promptGuidelines"); pg != nil && pg.IsObject() {
-		// Array of strings.
-		pgJSON, _ := pg.JSONStringify()
+		// Array of strings. jrt.stringifyValue, not JSONStringify (freed-heap
+		// reads — see stringifyValue's doc).
+		pgJSON, _ := jrt.stringifyValue(pg)
 		_ = json.Unmarshal([]byte(pgJSON), &def.PromptGuidelines)
 		pg.Free()
 	}
 	if p := v.GetPropertyStr("parameters"); p != nil && p.IsObject() {
 		// Re-serialize the JS object as JSON schema bytes.
-		jstr, _ := p.JSONStringify()
+		jstr, _ := jrt.stringifyValue(p)
 		def.Parameters = json.RawMessage(jstr)
 		p.Free()
 	}
 	if em := v.GetPropertyStr("executionMode"); em != nil {
-		def.ExecutionMode = ToolExecutionMode(em.String())
+		if em.IsString() {
+			def.ExecutionMode = ToolExecutionMode(em.String())
+		}
 		em.Free()
 	}
 	// execute(toolCallId, params, signal, onUpdate, ctx)
@@ -558,8 +574,10 @@ func jsToolDefToGo(v *qjs.Value, jrt *JSRuntime) (*ToolDefinition, error) {
 }
 
 // jsProviderConfigToGo converts a JS provider-config object.
-func jsProviderConfigToGo(v *qjs.Value) (*ProviderConfig, error) {
-	jstr, err := v.JSONStringify()
+func jsProviderConfigToGo(jrt *JSRuntime, v *qjs.Value) (*ProviderConfig, error) {
+	// jrt.stringifyValue, NOT v.JSONStringify() — the binding's stringify
+	// reads freed WASM heap (see stringifyValue's doc).
+	jstr, err := jrt.stringifyValue(v)
 	if err != nil {
 		return nil, err
 	}
@@ -628,11 +646,13 @@ func (j *JSRuntime) pinOAuthHandles(providerID string, config *qjs.Value) *JSOAu
 
 // jsValueToGo converts a qjs Value to a Go any via JSON. Used for free-form
 // values like sendMessage payloads, flag defaults, etc.
-func jsValueToGo(v *qjs.Value) any {
+func (j *JSRuntime) jsValueToGo(v *qjs.Value) any {
 	if v == nil {
 		return nil
 	}
-	s, err := v.JSONStringify()
+	// jrt.stringifyValue, not JSONStringify — the binding's stringify reads
+	// freed WASM heap (the F1-era "flag defaults silently wrong" mechanism).
+	s, err := j.stringifyValue(v)
 	if err != nil || s == "" || s == "undefined" {
 		return nil
 	}

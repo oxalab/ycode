@@ -230,18 +230,18 @@ func (pm *DefaultPackageManager) ListConfiguredPackages() []ConfiguredPackage {
 	for _, pkg := range orEmpty(globalSettings.Packages) {
 		source := packageSourceString(pkg)
 		result = append(result, ConfiguredPackage{
-			Source:       source,
-			Scope:        "user",
-			Filtered:     isPackageSourceFilter(pkg),
+			Source:        source,
+			Scope:         "user",
+			Filtered:      isPackageSourceFilter(pkg),
 			InstalledPath: pm.GetInstalledPath(source, "user"),
 		})
 	}
 	for _, pkg := range orEmpty(projectSettings.Packages) {
 		source := packageSourceString(pkg)
 		result = append(result, ConfiguredPackage{
-			Source:       source,
-			Scope:        "project",
-			Filtered:     isPackageSourceFilter(pkg),
+			Source:        source,
+			Scope:         "project",
+			Filtered:      isPackageSourceFilter(pkg),
 			InstalledPath: pm.GetInstalledPath(source, "project"),
 		})
 	}
@@ -393,7 +393,7 @@ func (pm *DefaultPackageManager) updateConfiguredSources(sources []configuredUpd
 
 	// NPM update checks
 	type npmCheckResult struct {
-		entry       npmUpdateTarget
+		entry        npmUpdateTarget
 		shouldUpdate bool
 	}
 	checkTasks := make([]func() (interface{}, error), len(npmCandidates))
@@ -949,6 +949,11 @@ func (pm *DefaultPackageManager) resolvePath(input string) string {
 	if strings.HasPrefix(trimmed, "~") {
 		return filepath.Join(getHomeDir(), trimmed[1:])
 	}
+	// TS path.resolve(this.cwd, trimmed): absolute inputs resolve to
+	// themselves (see resolvePathFromBase).
+	if filepath.IsAbs(trimmed) {
+		return filepath.Clean(trimmed)
+	}
 	abs, _ := filepath.Abs(filepath.Join(pm.cwd, trimmed))
 	return abs
 }
@@ -963,6 +968,14 @@ func (pm *DefaultPackageManager) resolvePathFromBase(input string, baseDir strin
 	}
 	if strings.HasPrefix(trimmed, "~") {
 		return filepath.Join(getHomeDir(), trimmed[1:])
+	}
+	// TS path.resolve(baseDir, input): an ABSOLUTE input resolves to itself —
+	// never joined against baseDir. The ported Join+Abs form turned every
+	// absolute -e path into baseDir+abs garbage, which then failed os.Stat
+	// and was silently skipped (the CLI resolves -e paths to absolute before
+	// they reach the package manager).
+	if filepath.IsAbs(trimmed) {
+		return filepath.Clean(trimmed)
 	}
 	abs, _ := filepath.Abs(filepath.Join(baseDir, trimmed))
 	return abs

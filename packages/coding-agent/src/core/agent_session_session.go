@@ -54,22 +54,22 @@ func (s *AgentSession) GetSessionStats() SessionStats {
 	}
 
 	return SessionStats{
-		SessionFile:      s.GetSessionFile(),
-		SessionID:        s.GetSessionID(),
-		UserMessages:     userMsgs,
+		SessionFile:       s.GetSessionFile(),
+		SessionID:         s.GetSessionID(),
+		UserMessages:      userMsgs,
 		AssistantMessages: assistantMsgs,
-		ToolCalls:        toolCalls,
-		ToolResults:      toolResults,
-		TotalMessages:    len(messages),
+		ToolCalls:         toolCalls,
+		ToolResults:       toolResults,
+		TotalMessages:     len(messages),
 		Tokens: TokenStats{
 			Input:      totalInput,
-			Output:    totalOutput,
-			CacheRead: totalCacheRead,
+			Output:     totalOutput,
+			CacheRead:  totalCacheRead,
 			CacheWrite: totalCacheWrite,
-			Total:     totalInput + totalOutput + totalCacheRead + totalCacheWrite,
+			Total:      totalInput + totalOutput + totalCacheRead + totalCacheWrite,
 		},
-		Cost:          totalCost,
-		ContextUsage:  s.GetContextUsage(),
+		Cost:         totalCost,
+		ContextUsage: s.GetContextUsage(),
 	}
 }
 
@@ -145,8 +145,8 @@ func (s *AgentSession) GetContextUsage() extensions.ContextUsage {
 func (s *AgentSession) SetSessionName(name string) {
 	s.SessionManager.AppendSessionInfo(name)
 	s.emit(AgentSessionEvent{
-		EventType:    "session_info_changed",
-		SessionName:  s.SessionManager.GetSessionName(),
+		EventType:   "session_info_changed",
+		SessionName: s.SessionManager.GetSessionName(),
 	})
 }
 
@@ -203,12 +203,15 @@ func (s *AgentSession) Reload() error {
 	}
 	s.buildRuntime(previousTools, previousFlags, true)
 
-	// Emit session start for reload
+	// Emit session start for reload — through the map conversion (the typed
+	// struct can't cross Runner.Emit's map assertion; see sessionStartEventMap).
 	if s.extensionRunner != nil {
-		s.extensionRunner.Emit(context.Background(), extensions.SessionStartEvent{
+		if m := sessionStartEventMap(extensions.SessionStartEvent{
 			Type:   "session_start",
 			Reason: "reload",
-		})
+		}); m != nil {
+			s.extensionRunner.Emit(context.Background(), m)
+		}
 	}
 
 	return nil
@@ -234,8 +237,8 @@ func (s *AgentSession) ExportToHtml(outputPath string) (string, error) {
 
 	// Build a session manager adapter
 	sm := &sessionManagerAdapter{
-		sm:       s.SessionManager,
-		entries:  s.SessionManager.GetBranch(""),
+		sm:      s.SessionManager,
+		entries: s.SessionManager.GetBranch(""),
 	}
 
 	opts := &exporthtml.ExportOptions{
