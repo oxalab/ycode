@@ -2,9 +2,9 @@ package extensions
 
 import (
 	"context"
-	"sync"
 	"fmt"
 	"strings"
+	"sync"
 )
 
 type ExtensionUIContext struct {
@@ -68,66 +68,72 @@ type PathWithExtension struct {
 }
 
 type ExtensionRunner struct {
-	mu 				sync.RWMutex
-	extensions 		[]*Extension
-	runtime 		*ExtensionRuntime
-	uiContext 		ExtensionUIContext
-	cwd 			string
-	sessionManager 	any
-	modelRegistry 	any
-	errorListeners 	[]ExtensionErrorListener
+	mu               sync.RWMutex
+	extensions       []*Extension
+	runtime          *ExtensionRuntime
+	uiContext        ExtensionUIContext
+	cwd              string
+	sessionManager   any
+	modelRegistry    any
+	errorListeners   []ExtensionErrorListener
 	errorListenersMu sync.RWMutex
-	hasUI 			bool
+	hasUI            bool
 
-	getModel 		func() any
-	isIdleFn		func() bool
-	getSignalFn 	func() context.Context
-	waitForIdleFn 	func() error
-	abortFn 		func()
-	hasPendingMessagesFn  func() bool
-	getContextUsageFn func() *ContextUsage
-	compactFn 		func(options *CompactOptions) error
-	getSystemPromptFn func() string
-	newSessionHandler NewSessionHandler
-	forkHandler 	ForkHandler
-	navigateTreeHandler NavigateTreeHandler
+	getModel             func() any
+	isIdleFn             func() bool
+	getSignalFn          func() context.Context
+	waitForIdleFn        func() error
+	abortFn              func()
+	hasPendingMessagesFn func() bool
+	getContextUsageFn    func() *ContextUsage
+	compactFn            func(options *CompactOptions) error
+	getSystemPromptFn    func() string
+	newSessionHandler    NewSessionHandler
+	forkHandler          ForkHandler
+	navigateTreeHandler  NavigateTreeHandler
 	switchSessionHandler SwitchSessionHandler
-	reloadHandler 	ReloadHandler
-	shutdownHandler ShutdownHandler
-	shortcutDiagnostics []any
-	commandDiagnostics []any
-	staleMessage 	string
+	reloadHandler        ReloadHandler
+	shutdownHandler      ShutdownHandler
+	shortcutDiagnostics  []any
+	commandDiagnostics   []any
+	staleMessage         string
 }
 
 func NewExtensionRunner(
-	extensions 	[]*Extension,
-	runtime    	*ExtensionRuntime,
-	cwd			string,
+	extensions []*Extension,
+	runtime *ExtensionRuntime,
+	cwd string,
 	sessionManager any,
 	modelRegistry any,
 ) *ExtensionRunner {
 	return &ExtensionRunner{
-		extensions:     extensions,
-		runtime:        runtime,
-		uiContext:      NoOpUIContext,
-		cwd:            cwd,
-		sessionManager: sessionManager,
-		modelRegistry:  modelRegistry,
-		getModel:       func() any { return nil },
-		isIdleFn:       func() bool { return true },
-		getSignalFn:    func() context.Context { return nil },
-		waitForIdleFn:  func() error { return nil },
-		abortFn:        func() {},
+		extensions:           extensions,
+		runtime:              runtime,
+		uiContext:            NoOpUIContext,
+		cwd:                  cwd,
+		sessionManager:       sessionManager,
+		modelRegistry:        modelRegistry,
+		getModel:             func() any { return nil },
+		isIdleFn:             func() bool { return true },
+		getSignalFn:          func() context.Context { return nil },
+		waitForIdleFn:        func() error { return nil },
+		abortFn:              func() {},
 		hasPendingMessagesFn: func() bool { return false },
 		getContextUsageFn:    func() *ContextUsage { return nil },
 		compactFn:            func(options *CompactOptions) error { return nil },
 		getSystemPromptFn:    func() string { return "" },
 		newSessionHandler:    func(options map[string]any) (map[string]bool, error) { return map[string]bool{"cancelled": false}, nil },
-		forkHandler:          func(entryID string, options map[string]any) (map[string]bool, error) { return map[string]bool{"cancelled": false}, nil },
-		navigateTreeHandler:  func(targetID string, options map[string]any) (map[string]bool, error) { return map[string]bool{"cancelled": false}, nil },
-		switchSessionHandler: func(sessionPath string, options map[string]any) (map[string]bool, error) { return map[string]bool{"cancelled": false}, nil },
-		reloadHandler:        func() error { return nil },
-		shutdownHandler:      func() {},
+		forkHandler: func(entryID string, options map[string]any) (map[string]bool, error) {
+			return map[string]bool{"cancelled": false}, nil
+		},
+		navigateTreeHandler: func(targetID string, options map[string]any) (map[string]bool, error) {
+			return map[string]bool{"cancelled": false}, nil
+		},
+		switchSessionHandler: func(sessionPath string, options map[string]any) (map[string]bool, error) {
+			return map[string]bool{"cancelled": false}, nil
+		},
+		reloadHandler:   func() error { return nil },
+		shutdownHandler: func() {},
 	}
 }
 
@@ -135,8 +141,8 @@ func (r *ExtensionRunner) BindCore(
 	actions *ExtensionActions,
 	contextActions *ExtensionContextActions,
 	providerActions *struct {
-		RegisterProvider 	func(name string, config *ProviderConfig)
-		UnregisterProvider  func(name string)
+		RegisterProvider   func(name string, config *ProviderConfig)
+		UnregisterProvider func(name string)
 	},
 ) {
 	if actions != nil {
@@ -184,7 +190,7 @@ func (r *ExtensionRunner) BindCore(
 			r.getSystemPromptFn = contextActions.GetSystemPrompt
 		}
 	}
-	
+
 	// Flush pending provider registrations
 	for _, reg := range r.runtime.PendingProviderRegistrations {
 		if providerActions != nil && providerActions.RegisterProvider != nil {
@@ -250,7 +256,6 @@ func (r *ExtensionRunner) GetExtensionPaths() []string {
 	}
 	return paths
 }
-
 
 func (r *ExtensionRunner) GetAllRegisteredTool() []*RegisteredTool {
 	toolsByName := make(map[string]*RegisteredTool)
@@ -426,7 +431,13 @@ func (r *ExtensionRunner) Shutdown() {
 func (r *ExtensionRunner) CreateContext() map[string]any {
 	r.assertActive()
 	ctx := make(map[string]any)
-	ctx["ui"] = r.uiContext
+	// POINTER, not value: BuildJSContext reads runnerCtx["ui"].(*ExtensionUIContext)
+	// — a struct value never matched, so ctx.ui was undefined for EVERY real
+	// session handler (events/tools/commands — the E1 live-binary finding; the
+	// in-process ui tests pass because they hand-build the ctx map with a
+	// pointer). Copy: ExtensionUIContext is a struct of func fields.
+	ui := r.uiContext
+	ctx["ui"] = &ui
 	ctx["hasUI"] = r.HasUI()
 	ctx["cwd"] = r.cwd
 	ctx["sessionManager"] = r.sessionManager
@@ -727,10 +738,10 @@ func (r *ExtensionRunner) EmitBeforeAgentStart(
 
 		for _, handler := range handlers {
 			event := &BeforeAgentStartEvent{
-				Type:               "before_agent_start",
-				Prompt:             prompt,
-				Images:             images,
-				SystemPrompt:       currentSystemPrompt,
+				Type:                "before_agent_start",
+				Prompt:              prompt,
+				Images:              images,
+				SystemPrompt:        currentSystemPrompt,
 				SystemPromptOptions: systemPromptOptions,
 			}
 			result, err := handler(event, extCtx)

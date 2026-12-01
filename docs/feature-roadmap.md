@@ -11,7 +11,8 @@ before code, hand-verify the TS reference at source, mutation-verify every fix (
 The order below is the recommended queue — dependency-driven, not priority-ranked. Any item can
 jump ahead if its capability is needed sooner. **Status: F1 ✅ RESOLVED 2026-11-25; F2 ✅
 RESOLVED 2026-11-27; F4 ✅ RESOLVED 2026-11-28; F3 ✅ RESOLVED 2026-11-29 — the post-audit
-roadmap is CLOSED (all four items resolved).**
+roadmap is CLOSED (all four items resolved). E1 ✅ RESOLVED 2026-11-30 — the live-binary
+extension e2e harness (7 production findings found and fixed; see the E1 section).**
 
 ---
 
@@ -352,6 +353,102 @@ accumulates — same magnitude as command re-registration). NotifyCh overflow dr
 released the last wait (the job pump), otherwise the next runtime entry.
 
 **This closes the post-audit roadmap: F1→F2→F4→F3 all resolved.**
+
+---
+
+## E1 — Live extension e2e harness — ✅ RESOLVED (2026-11-30)
+
+The roadmap was closed, but every F1–F4 feature had only in-process (package-level) test
+coverage — no test had ever run a real JS extension through the COMPILED binary. E1 built
+the repo's first e2e package (`packages/coding-agent/src/e2e`, black-box, test-only): a
+generated demo extension exercising the whole surface, driven over the real interfaces —
+RPC JSON lines (`get_commands`/`prompt`/`get_available_models`/`get_messages`/
+`extension_ui_request`/`extension_ui_response`), print mode (`-p`), stderr diagnostics,
+exit codes — with a local scripted SSE server standing in for the openai-completions wire
+via a models.json custom provider (`baseUrl` is the FULL chat-completions URL — used
+verbatim), fully offline under `YCODE_CODING_AGENT_DIR` sandboxes (never the real
+`~/.ycode`). Scenarios: registration + bridged-provider availability (sandbox auth.json
+seeded — TS-faithful: oauth providers' models are hidden until auth exists),
+command path (`/cmd` + `ctx.ui.notify` + `pi.exec` of the binary itself + the waitForIdle
+action shim + the RPC input-dialog round-trip), full agent turn with a scripted
+`tool_call` (arg-3 signal facade shape pinned from inside the real loop), print-mode turn,
+broken-fixture startup, RPC abort mid-turn. Runs always-on with the standard suite
+(ephemeral ports, bounded waits, clean EOF shutdown; env-guard `YCODE_E2E` is the
+documented fallback if it ever proves flaky under load).
+
+**E1 was the story's real payload — SEVEN production findings, all shipped features were
+broken in the real binary despite fully green in-process tests:**
+
+1. **The binary loaded ZERO extensions.** The stub-era `PackageManager` interface (2-arg
+   `ResolveExtensionSources`) matched NO implementation and no caller ever wired one —
+   `l.packageManager` was structurally always nil, so `-e` paths, settings extensions, and
+   `.ycode/extensions` auto-discovery were all silently dropped (the "Extension path does
+   not exist" check on `additionalExtensionPaths` was the only live extension-path code).
+   Fix: `NewDefaultResourceLoader` always owns a `DefaultPackageManager` (TS
+   resource-loader.ts:212-216), the interface reshaped to the concrete signatures with
+   error propagation out of `Reload`, and the dead stub-era comment retired.
+2. **Three copies of the same `path.resolve` translation bug** (`Join`+`Abs` where TS uses
+   `resolve`, which passes absolute inputs through): `resolvePathFromBase`,
+   `resolvePath`, and the loader's `resolveResourcePath` — absolute `-e` paths became
+   `cwd+abs` garbage (silently skipped, or doubled so badly the load error surfaced with a
+   mangled path). Fix: `filepath.IsAbs → Clean` in all three.
+3. **`fastschema/qjs` v0.0.6 `Value.JSONStringify()` reads freed WASM heap** — its C
+   helper frees the C string and THEN returns the pointer to it (helpers.c:583-608); the
+   prefix bytes are freelist bookkeeping by read time (`invalid character '\x02'`).
+   This is very plausibly the deep mechanism behind the F1-era "flag-default reads
+   silently failed" corruption saga (`jsValueToGo` fed flag defaults through it). Fix:
+   `stringifyValue` (5th bootstrap eval `stringify.js` installs `__piJSONStringify`;
+   Go calls it via `Value.InvokeJS` — the QJS_Call machinery, no Eval, safe inside
+   SetFunc callbacks — and reads via `String()`, the QJS_ToCString path that does NOT
+   free before read). All four `JSONStringify()` call sites swapped. Residual: the
+   binding's `String()` leaks its C string (no exported `QJS_FreeCString`) — pre-existing,
+   binding-level, not addressable without patching the prebuilt wasm.
+4. **The services-level pending-registration drain dropped oauth handles** — it ran
+   BEFORE the session's bind flush and emptied the queue through the raw
+   `providerConfigToInput`, so every bridged provider failed validation ("apiKey or oauth
+   is required") in the binary while the F3 tests (driving bindExtensionCore directly)
+   passed. Fix: shared `providerConfigToRegistryInput` used by both paths.
+5. **`session_start` was silently dropped at every emission** — `Runner.Emit` dispatches
+   `event.(map[string]any)["type"]`; the typed `SessionStartEvent` struct never matched
+   it, and the fresh-session default didn't even set `Type`. Fix: `sessionStartEventMap`
+   (json-tags conversion) at all three emission sites + `Type: "session_start"` in the
+   default.
+6. **`ctx.ui` was undefined for EVERY real session handler** — `CreateContext` stored
+   `ctx["ui"]` as a struct VALUE while `BuildJSContext` asserts `*ExtensionUIContext`;
+   the in-process ui tests pass because they hand-build ctx maps with a pointer. Fix:
+   store a pointer to a copy.
+7. **Extension tool results reached the model as a Go `%v` dump of the response map** —
+   `definitionContent` never unwrapped the JS-bridge ToolResponse shape
+   (`{"content":[...],"details":…}`; TS needs no conversion — the ToolResponse IS the
+   AgentToolResult). Fix: `toolResponseContent` (text blocks convert; other blocks
+   survive as their JSON; details ride through) + shared `definitionToolResult`.
+   BONUS: `jsToolDefToGo` read absent string props unguarded — the binding's `String()`
+   renders JS `undefined` as the literal text `"undefined"` ("promptSnippet: undefined"
+   leaked into the system prompt's tool list) — every def prop read now `IsString`-guarded.
+
+**Tests**: NEW `e2e` package (5 scenarios above; the RPC prompt responds at PREFLIGHT —
+turn completion rides the `AgentSessionEvent` stream with PascalCase keys, so the harness
+waits for `agent_end`, not the per-round `turn_end`); NEW `js_stringify_test.go` (content
+pins, cyclic→error, a 200-iteration allocation-churn round-trip through the REAL
+`jsProviderConfigToGo` — the corruption killer — and the full-chain registration shape);
+NEW `agent_session_sessionstart_test.go` (session_start delivery through BindExtensions
+with a recording UI stub). **Mutations 10/10 killed**: default-PM removed; both IsAbs
+branches disabled; stringify.js bootstrap gutted; `jsProviderConfigToGo` reverted to
+`JSONStringify()` (the churn test corrupts it); drain reverted to the raw conversion;
+fresh-session `Type` blanked; `sessionStartEventMap` gutted; `ctx["ui"]` reverted to a
+value; `promptSnippet` guard removed (def carries "undefined"); `toolResponseContent`
+gutted (print mode `%v`-dumps). Build+vet+full suite+`-count=3` green. Gotcha recorded:
+`go fmt ./pkg/...` blanket-runs reformat the repo's deliberately hand-formatted files —
+revert everything outside the story's own file list (done here; 130+ files restored).
+
+**Residuals**: the oauth login FLOW stays TUI-only (no headless entry to
+`authStorage.login` — live-binary coverage = registration + seeded-auth availability);
+the binding's `String()` C-string leak (binding-level); RPC `prompt` is fire-and-forget
+at preflight (TS protocol parity — clients ride the event stream); the e2e suite adds
+~25–45s to the full run (always-on by choice; env-guard documented as the fallback).
+
+**This closes E1: the extension runtime is verified live, and the seven findings it
+exposed are fixed.**
 
 ---
 

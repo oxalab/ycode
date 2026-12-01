@@ -13,11 +13,9 @@ import (
 // Types
 // ============================================================================
 
-
-
 // ResourceExtensionPaths holds paths contributed by extensions.
 type ResourceExtensionPaths struct {
-	SkillPaths []PathEntry
+	SkillPaths  []PathEntry
 	PromptPaths []PathEntry
 	ThemePaths  []PathEntry
 }
@@ -66,7 +64,7 @@ type AgentsFilesResult struct {
 }
 
 // ============================================================================
-// PackageManager Interface (stub until package-manager.go is ported)
+// PackageManager Interface
 // ============================================================================
 
 // ResolvedPathEntry represents a discovered resource path with metadata.
@@ -84,10 +82,15 @@ type ResolvedPaths struct {
 	Themes     []ResolvedPathEntry
 }
 
-// PackageManager resolves resource paths from packages and config.
+// PackageManager resolves resource paths from packages and config
+// (package_manager.go; TS package-manager.ts). DefaultPackageManager
+// implements it; DefaultResourceLoader always owns one (TS
+// resource-loader.ts:212-216) — settings-configured packages/entries,
+// project+user auto-discovery, and the CLI -e temporary sources all flow
+// through it.
 type PackageManager interface {
-	Resolve() *ResolvedPaths
-	ResolveExtensionSources(paths []string, temporary bool) *ResolvedPaths
+	Resolve(onMissing func(source string) (MissingSourceAction, error)) (*ResolvedPaths, error)
+	ResolveExtensionSources(paths []string, local bool, temporary bool) (*ResolvedPaths, error)
 }
 
 // ============================================================================
@@ -155,21 +158,21 @@ type DefaultResourceLoader struct {
 	appendSystemPromptOverride func(base []string) []string
 
 	// Loaded state
-	extensionsResult          *extensions.LoadExtensionsResult
-	skillsResult              *LoadSkillsResult
-	promptsResult             *PromptLoadResult
-	themesResult              *ThemeLoadResult
-	agentsFilesResult         *AgentsFilesResult
-	systemPrompt              string
-	appendSystemPrompt        []string
+	extensionsResult   *extensions.LoadExtensionsResult
+	skillsResult       *LoadSkillsResult
+	promptsResult      *PromptLoadResult
+	themesResult       *ThemeLoadResult
+	agentsFilesResult  *AgentsFilesResult
+	systemPrompt       string
+	appendSystemPrompt []string
 
 	// Path tracking for extension resources
-	lastSkillPaths            []string
-	lastPromptPaths           []string
-	lastThemePaths            []string
-	extensionSkillSourceInfos map[string]SourceInfo
+	lastSkillPaths             []string
+	lastPromptPaths            []string
+	lastThemePaths             []string
+	extensionSkillSourceInfos  map[string]SourceInfo
 	extensionPromptSourceInfos map[string]SourceInfo
-	extensionThemeSourceInfos map[string]SourceInfo
+	extensionThemeSourceInfos  map[string]SourceInfo
 }
 
 // NewDefaultResourceLoader creates a new resource loader with the given options.
@@ -184,41 +187,57 @@ func NewDefaultResourceLoader(options DefaultResourceLoaderOptions) *DefaultReso
 		eb = CreateEventBus()
 	}
 
+	// TS resource-loader.ts:212-216 — the loader ALWAYS owns a package
+	// manager. The Go port had made it an optional field that no production
+	// caller ever set (and the stub-era interface shape matched no
+	// implementation), so every binary ran with nil: -e paths, settings
+	// extensions, and .ycode/extensions auto-discovery were all silently
+	// dropped and broken extensions failed silently (no load-error
+	// diagnostics — LoadExtensions never saw a path).
+	pm := options.PackageManager
+	if pm == nil {
+		pm = NewDefaultPackageManager(PackageManagerOptions{
+			Cwd:             options.Cwd,
+			AgentDir:        options.AgentDir,
+			SettingsManager: sm,
+		})
+	}
+
 	return &DefaultResourceLoader{
-		cwd:                       options.Cwd,
-		agentDir:                  options.AgentDir,
-		settingsManager:           sm,
-		eventBus:                  eb,
-		packageManager:            options.PackageManager,
-		additionalExtensionPaths:  options.AdditionalExtensionPaths,
-		additionalSkillPaths:      options.AdditionalSkillPaths,
-		additionalPromptPaths:     options.AdditionalPromptPaths,
-		additionalThemePaths:      options.AdditionalThemePaths,
-		extensionFactories:        options.ExtensionFactories,
-		noExtensions:              options.NoExtensions,
-		noSkills:                  options.NoSkills,
-		noPromptTemplates:         options.NoPromptTemplates,
-		noThemes:                  options.NoThemes,
-		noContextFiles:            options.NoContextFiles,
-		systemPromptSource:        options.SystemPrompt,
-		appendSystemPromptSource:  options.AppendSystemPrompt,
-		extensionsOverride:        options.ExtensionsOverride,
-		skillsOverride:            options.SkillsOverride,
-		promptsOverride:           options.PromptsOverride,
-		themesOverride:            options.ThemesOverride,
-		agentsFilesOverride:       options.AgentsFilesOverride,
-		systemPromptOverride:      options.SystemPromptOverride,
+		cwd:                        options.Cwd,
+		agentDir:                   options.AgentDir,
+		settingsManager:            sm,
+		eventBus:                   eb,
+		packageManager:             pm,
+		additionalExtensionPaths:   options.AdditionalExtensionPaths,
+		additionalSkillPaths:       options.AdditionalSkillPaths,
+		additionalPromptPaths:      options.AdditionalPromptPaths,
+		additionalThemePaths:       options.AdditionalThemePaths,
+		extensionFactories:         options.ExtensionFactories,
+		noExtensions:               options.NoExtensions,
+		noSkills:                   options.NoSkills,
+		noPromptTemplates:          options.NoPromptTemplates,
+		noThemes:                   options.NoThemes,
+		noContextFiles:             options.NoContextFiles,
+		systemPromptSource:         options.SystemPrompt,
+		appendSystemPromptSource:   options.AppendSystemPrompt,
+		extensionsOverride:         options.ExtensionsOverride,
+		skillsOverride:             options.SkillsOverride,
+		promptsOverride:            options.PromptsOverride,
+		themesOverride:             options.ThemesOverride,
+		agentsFilesOverride:        options.AgentsFilesOverride,
+		systemPromptOverride:       options.SystemPromptOverride,
 		appendSystemPromptOverride: options.AppendSystemPromptOverride,
 		extensionsResult: &extensions.LoadExtensionsResult{
 			Runtime: extensions.CreateExtensionRuntime(),
 		},
-		skillsResult:              &LoadSkillsResult{},
-		promptsResult:             &PromptLoadResult{},
-		themesResult:              &ThemeLoadResult{},
-		agentsFilesResult:         &AgentsFilesResult{},
-		extensionSkillSourceInfos: make(map[string]SourceInfo),
+		skillsResult:               &LoadSkillsResult{},
+		promptsResult:              &PromptLoadResult{},
+		themesResult:               &ThemeLoadResult{},
+		agentsFilesResult:          &AgentsFilesResult{},
+		extensionSkillSourceInfos:  make(map[string]SourceInfo),
 		extensionPromptSourceInfos: make(map[string]SourceInfo),
-		extensionThemeSourceInfos: make(map[string]SourceInfo),
+		extensionThemeSourceInfos:  make(map[string]SourceInfo),
 	}
 }
 
@@ -297,17 +316,25 @@ func (l *DefaultResourceLoader) Reload() error {
 	// Reload settings
 	l.settingsManager.Reload()
 
-	// Resolve paths from package manager
-	var resolvedPaths *ResolvedPaths
+	// Resolve paths from package manager (TS resource-loader.ts:324-326 —
+	// resolve() + resolveExtensionSources(additional, {temporary: true});
+	// errors propagate out of reload()).
+	resolvedPaths := &ResolvedPaths{}
 	if l.packageManager != nil {
-		resolvedPaths = l.packageManager.Resolve()
-	} else {
-		resolvedPaths = &ResolvedPaths{}
+		rp, err := l.packageManager.Resolve(nil)
+		if err != nil {
+			return fmt.Errorf("resolve resource paths: %w", err)
+		}
+		resolvedPaths = rp
 	}
 
 	cliExtensionPaths := &ResolvedPaths{}
 	if l.packageManager != nil {
-		cliExtensionPaths = l.packageManager.ResolveExtensionSources(l.additionalExtensionPaths, true)
+		cp, err := l.packageManager.ResolveExtensionSources(l.additionalExtensionPaths, false, true)
+		if err != nil {
+			return fmt.Errorf("resolve extension sources: %w", err)
+		}
+		cliExtensionPaths = cp
 	}
 
 	metadataByPath := make(map[string]PathMetadata)
@@ -542,11 +569,11 @@ func (l *DefaultResourceLoader) updateSkillsFromPaths(skillPaths []string, metad
 		skillsData = LoadSkillsResult{}
 	} else {
 		skillsData = LoadSkills(LoadSkillsOptions{
-        Cwd:            l.cwd,
-        AgentDir:       l.agentDir,
-        SkillPaths:     skillPaths,
-        IncludeDefaults: false,
-    	})
+			Cwd:             l.cwd,
+			AgentDir:        l.agentDir,
+			SkillPaths:      skillPaths,
+			IncludeDefaults: false,
+		})
 	}
 
 	result := &skillsData
@@ -573,9 +600,9 @@ func (l *DefaultResourceLoader) updatePromptsFromPaths(promptPaths []string, met
 		result = &PromptLoadResult{}
 	} else {
 		loaded := LoadPromptTemplates(LoadPromptTemplateOptions{
-			Cwd:            l.cwd,
-			AgentDir:       l.agentDir,
-			PromptPaths:    promptPaths,
+			Cwd:             l.cwd,
+			AgentDir:        l.agentDir,
+			PromptPaths:     promptPaths,
 			IncludeDefaults: false,
 		})
 		result = l.dedupePrompts(loaded)
@@ -659,9 +686,9 @@ func (l *DefaultResourceLoader) applyExtensionSourceInfo(exts []*extensions.Exte
 		for _, cmd := range ext.Commands {
 			cmd.SourceInfo = si
 		}
-			for _, tool := range ext.Tools {
-				tool.SourceInfo = si
-			}
+		for _, tool := range ext.Tools {
+			tool.SourceInfo = si
+		}
 	}
 }
 
@@ -818,6 +845,13 @@ func (l *DefaultResourceLoader) resolveResourcePath(p string) string {
 		expanded = filepath.Join(home, trimmed[2:])
 	} else if strings.HasPrefix(trimmed, "~") {
 		expanded = filepath.Join(home, trimmed[1:])
+	}
+	// TS path.resolve(this.cwd, expanded): absolute inputs resolve to
+	// themselves (see DefaultPackageManager.resolvePathFromBase — same
+	// Join+Abs translation bug, this one doubled every absolute -e path
+	// before LoadExtensions saw it).
+	if filepath.IsAbs(expanded) {
+		return filepath.Clean(expanded)
 	}
 	abs, _ := filepath.Abs(filepath.Join(l.cwd, expanded))
 	return abs
@@ -1136,7 +1170,6 @@ func IsLocalPath(p string) bool { return isLocalPath(p) }
 // Shared Helpers
 // ============================================================================
 
-
 func pathsOf(entries []PathEntry) []string {
 	paths := make([]string, len(entries))
 	for i, e := range entries {
@@ -1160,4 +1193,3 @@ func hasDiagnosticForPath(diagnostics []ResourceDiagnostic, path string) bool {
 	}
 	return false
 }
-

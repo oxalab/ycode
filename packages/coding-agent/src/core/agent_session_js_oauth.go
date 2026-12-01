@@ -35,6 +35,23 @@ func (s *AgentSession) extensionJSRuntime() *extensions.JSRuntime {
 	return jr
 }
 
+// providerConfigToRegistryInput converts a JS ProviderConfig into the
+// model-registry input, converting pinned *JSOAuthHandles into the delegating
+// OAuthProviderConfig when jr is available. The SHARED conversion for both
+// pending-registration drain paths — the services-level drain (which the real
+// binary hits first, agent_session_services.go) and the session's bind-time
+// providerActions flush: the services drain runs before a session exists, so
+// it must be oauth-aware too or bridged providers fail validation
+// ("apiKey or oauth is required" — the E1 live-binary finding; the in-process
+// F3 tests only drove the bind flush and never saw it).
+func providerConfigToRegistryInput(config *extensions.ProviderConfig, jr *extensions.JSRuntime) *ProviderConfigInput {
+	input := providerConfigToInput(config)
+	if h, ok := config.OAuth.(*extensions.JSOAuthHandles); ok && jr != nil {
+		input.OAuth = bridgedOAuthConfig(h.ProviderID, h, jr)
+	}
+	return input
+}
+
 // bridgedOAuthConfig converts a JS provider config's pinned oauth handles
 // into the model-registry OAuthProviderConfig whose funcs delegate to the
 // runtime. nil handles → nil (no oauth).

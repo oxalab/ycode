@@ -559,6 +559,27 @@ func (j *JSRuntime) installMinimalShims() error {
 	if err != nil {
 		return err
 	}
+	// stringify.js — the SAFE JSON-serialization helper (5th bootstrap eval,
+	// keeping the scripts independent per the eval-shape lesson above).
+	// fastschema/qjs v0.0.6's Value.JSONStringify() is UNUSABLE: its C helper
+	// (QJS_JSONStringify, helpers.c:583-608) frees the C string and THEN
+	// returns the pointer to it — every read is a use-after-free whose prefix
+	// bytes are freelist bookkeeping by the time Go reads them (the
+	// "invalid character '\x02'" corruption class; very likely the deep
+	// mechanism behind the F1-era silently-wrong flag-default reads via
+	// jsValueToGo). Go reaches JSON.stringify through THIS JS function via
+	// Value.InvokeJS (the QJS_Call machinery — no Eval, safe inside SetFunc
+	// callbacks) and reads the result with String() (the QJS_ToCString path,
+	// which does NOT free before read). Found by the E1 live-binary e2e
+	// (the in-process F3 fixtures never hit the corrupted heap state).
+	_, err = j.ctx.Eval("stringify.js", qjs.Code(`(function(){
+		globalThis.__piJSONStringify = function (v) {
+			try { return JSON.stringify(v); } catch (e) { return undefined; }
+		};
+	})();`), qjs.TypeGlobal())
+	if err != nil {
+		return err
+	}
 	return err
 }
 
@@ -720,6 +741,31 @@ func (j *JSRuntime) InvokeFactory(factoryHandle int64, piValue *qjs.Value) error
 		}
 	}
 	return nil
+}
+
+// stringifyValue converts a JS value to its JSON string via the bootstrap
+// __piJSONStringify helper (stringify.js) invoked through Value.InvokeJS (the
+// QJS_Call machinery — no Eval, so it is safe inside the SetFunc callbacks
+// that run while the factory/handler eval holds j.mu) and the SAFE String()
+// read. NEVER use the binding's Value.JSONStringify() — it reads freed WASM
+// heap (see the stringify.js bootstrap comment for the mechanism). Caller
+// holds j.mu and must not Free v (borrowed). A non-serializable value
+// (stringify threw → the helper returns undefined) surfaces as an error,
+// mirroring the old error surface.
+func (j *JSRuntime) stringifyValue(v *qjs.Value) (string, error) {
+	if v == nil {
+		return "", fmt.Errorf("stringify: nil value")
+	}
+	g := j.ctx.Global()
+	res, err := g.InvokeJS("__piJSONStringify", v)
+	if err != nil {
+		return "", fmt.Errorf("stringify: %w", err)
+	}
+	defer res.Free()
+	if res.IsUndefined() || res.IsNull() {
+		return "", fmt.Errorf("value is not JSON-serializable")
+	}
+	return res.String(), nil
 }
 
 // fireJSON invokes a pinned callable, passing the args as a JSON array which

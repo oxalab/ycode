@@ -147,8 +147,15 @@ func (s *AgentSession) BindExtensions(bindings ExtensionBindings) error {
 
 	s.applyExtensionBindings(s.extensionRunner)
 
-	ctx := context.Background()
-	s.extensionRunner.Emit(ctx, s.sessionStartEvent)
+	// The runner's event dispatch is map-based (Emit asserts
+	// event.(map[string]any) and reads ["type"]); the typed SessionStartEvent
+	// struct failed that assertion and was SILENTLY DROPPED — no extension
+	// ever saw session_start in a real binary (the E1 live-binary finding).
+	// Convert through the struct's json tags so the wire shape stays the
+	// source of truth.
+	if m := sessionStartEventMap(s.sessionStartEvent); m != nil {
+		s.extensionRunner.Emit(context.Background(), m)
+	}
 
 	// Discover extension resources (skills, prompts, themes)
 	s.extendResourcesFromExtensions(
@@ -357,17 +364,11 @@ func (s *AgentSession) bindExtensionCore(runner *extensions.ExtensionRunner) {
 		UnregisterProvider func(name string)
 	}{
 		RegisterProvider: func(name string, config *extensions.ProviderConfig) {
-			input := providerConfigToInput(config)
-			// F3: a JS-registered oauth object carries pinned login-function
-			// handles — convert them into the registry's delegating
-			// OAuthProviderConfig (the bridged login/refresh/getApiKey flow).
-			// The runtime resolves late-bound so post-bind registrations see
+			// The oauth-aware shared conversion (see
+			// providerConfigToRegistryInput in agent_session_js_oauth.go) —
+			// the runtime resolves late-bound so post-bind registrations see
 			// the live runtime.
-			if h, ok := config.OAuth.(*extensions.JSOAuthHandles); ok {
-				if jr := s.extensionJSRuntime(); jr != nil {
-					input.OAuth = bridgedOAuthConfig(name, h, jr)
-				}
-			}
+			input := providerConfigToRegistryInput(config, s.extensionJSRuntime())
 			_ = s.modelRegistry.RegisterProvider(name, input)
 		},
 		UnregisterProvider: func(name string) {
@@ -689,13 +690,7 @@ func buildAgentToolFromDefinition(name string, entry ToolDefinitionEntry, ctxFac
 						},
 					}, err
 				}
-				content := definitionContent(result)
-				if content == nil {
-					content = []llm.ContentBlock{
-						llm.TextContent{Type: "text", Text: fmt.Sprintf("%v", result)},
-					}
-				}
-				return sdk.AgentToolResult[any]{Content: content}, nil
+				return definitionToolResult(name, result), nil
 			}
 			// If the definition has its own Execute function, use it
 			if entry.Definition.Execute != nil {
@@ -719,13 +714,7 @@ func buildAgentToolFromDefinition(name string, entry ToolDefinitionEntry, ctxFac
 						},
 					}, err
 				}
-				content := definitionContent(result)
-				if content == nil {
-					content = []llm.ContentBlock{
-						llm.TextContent{Type: "text", Text: fmt.Sprintf("%v", result)},
-					}
-				}
-				return sdk.AgentToolResult[any]{Content: content}, nil
+				return definitionToolResult(name, result), nil
 			}
 			// Extension/custom tool execution is delegated to the extension runner
 			// at a higher level. This stub satisfies the AgentTool interface.
@@ -752,4 +741,75 @@ func definitionContent(result any) []llm.ContentBlock {
 		return ter.Content
 	}
 	return nil
+}
+
+// sessionStartEventMap converts the typed SessionStartEvent into the map
+// shape the runner's dispatch reads (Runner.Emit asserts map[string]any and
+// reads ["type"]). The typed struct can never cross that assertion, so every
+// struct-typed session_start emission was silently dropped (the E1
+// live-binary finding). nil on a marshal failure (never expected).
+func sessionStartEventMap(ev extensions.SessionStartEvent) map[string]any {
+	raw, err := json.Marshal(ev)
+	if err != nil {
+		return nil
+	}
+	var m map[string]any
+	if json.Unmarshal(raw, &m) != nil {
+		return nil
+	}
+	return m
+}
+
+// toolResponseContent unwraps a JS-bridge tool result — the ToolResponse
+// shape crossing the JSON bridge as {"content": [blocks], "details": any} —
+// into content blocks + details. TS has no conversion to mirror
+// (tool-definition-wrapper.ts: the ToolResponse IS the AgentToolResult
+// natively); the Go JSON bridge yields plain maps, so the shape is decoded
+// here. Text blocks convert to llm.TextContent; any other block type
+// survives as its JSON (never dropped, never %v-dumped). ok=false when the
+// result is not that shape (builtin results keep their own paths).
+func toolResponseContent(result any) (blocks []llm.ContentBlock, details any, ok bool) {
+	m, isMap := result.(map[string]any)
+	if !isMap {
+		return nil, nil, false
+	}
+	raw, isArr := m["content"].([]any)
+	if !isArr {
+		return nil, nil, false
+	}
+	for _, rb := range raw {
+		bm, isObj := rb.(map[string]any)
+		if !isObj {
+			continue
+		}
+		if t, _ := bm["type"].(string); t == "text" {
+			text, _ := bm["text"].(string)
+			blocks = append(blocks, llm.TextContent{Type: "text", Text: text})
+			continue
+		}
+		if jb, err := json.Marshal(bm); err == nil {
+			blocks = append(blocks, llm.TextContent{Type: "text", Text: string(jb)})
+		}
+	}
+	return blocks, m["details"], true
+}
+
+// definitionToolResult converts a ToolDefinition execute result into the
+// AgentToolResult: builtin ToolExecuteResult shapes via definitionContent,
+// JS-bridge ToolResponse maps via toolResponseContent (the E1 live-binary
+// finding: extension tool output reached the model as a Go %v dump of the
+// response map because nothing unwrapped the shape), and the %v dump as the
+// last resort.
+func definitionToolResult(name string, result any) sdk.AgentToolResult[any] {
+	if content := definitionContent(result); content != nil {
+		return sdk.AgentToolResult[any]{Content: content}
+	}
+	if blocks, details, ok := toolResponseContent(result); ok {
+		return sdk.AgentToolResult[any]{Content: blocks, Details: details}
+	}
+	return sdk.AgentToolResult[any]{
+		Content: []llm.ContentBlock{
+			llm.TextContent{Type: "text", Text: fmt.Sprintf("%v", result)},
+		},
+	}
 }
