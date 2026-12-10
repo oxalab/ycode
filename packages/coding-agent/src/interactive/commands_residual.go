@@ -125,6 +125,7 @@ func (o *Orchestrator) cmdReload() {
 			o.engine.RequestRender()
 			return
 		}
+		o.applyTerminalSettings()
 		o.engine.Mutate(func() { o.addNotice(o.th.Fg("dim", "Resources reloaded")) })
 		o.engine.RequestRender()
 	}()

@@ -194,6 +194,7 @@ func (o *Orchestrator) rebindSession() {
 	o.session = o.runtime.Session()
 	o.unsubAgent = o.subscribeAgent()
 	o.unsubSession = o.subscribeSession()
+	o.applyTerminalSettings()
 
 	o.engine.Mutate(func() {
 		o.rebuildTranscript()

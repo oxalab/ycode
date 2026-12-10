@@ -80,3 +80,42 @@ func TestSetEnabledModelsPersistsAndClears(t *testing.T) {
 		t.Fatalf("GetEnabledModels after empty-slice clear = %v, want none", got)
 	}
 }
+
+func TestQuietStartupReadsTSKey(t *testing.T) {
+	agentDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(agentDir, "settings.json"),
+		[]byte(`{"quietStartup": true}`), 0644); err != nil {
+		t.Fatal(err)
+	}
+	sm := NewSettingsManager(NewFileSettingsStorage(t.TempDir(), agentDir))
+	if !sm.GetQuietStartup() {
+		t.Fatal(`GetQuietStartup from {"quietStartup":true} = false, want true`)
+	}
+}
+
+// TS getClearOnShrink (settings-manager.ts:936-942): the setting wins when
+// present (even false); otherwise PI_CLEAR_ON_SHRINK=1.
+func TestClearOnShrinkReadsTerminalKey(t *testing.T) {
+	cases := []struct {
+		name, settings, env string
+		want                bool
+	}{
+		{"setting true", `{"terminal": {"clearOnShrink": true}}`, "", true},
+		{"setting false beats env", `{"terminal": {"clearOnShrink": false}}`, "1", false},
+		{"unset falls back to env", `{}`, "1", true},
+		{"unset no env", `{}`, "", false},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			t.Setenv("PI_CLEAR_ON_SHRINK", c.env)
+			agentDir := t.TempDir()
+			if err := os.WriteFile(filepath.Join(agentDir, "settings.json"), []byte(c.settings), 0644); err != nil {
+				t.Fatal(err)
+			}
+			sm := NewSettingsManager(NewFileSettingsStorage(t.TempDir(), agentDir))
+			if got := sm.GetClearOnShrink(); got != c.want {
+				t.Fatalf("GetClearOnShrink() = %v, want %v (settings %s, env %q)", got, c.want, c.settings, c.env)
+			}
+		})
+	}
+}
