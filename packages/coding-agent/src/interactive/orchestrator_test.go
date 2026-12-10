@@ -305,7 +305,7 @@ func TestCompactionLifecycleLoaderEscapeAndNotices(t *testing.T) {
 	// Error end → error line with the message.
 	o.chat = &tui.Container{}
 	start(core.CompactionThreshold)
-	end(core.AgentSessionEvent{EventType: "compaction_end", ComapctionError: "Compaction failed: boom"})
+	end(core.AgentSessionEvent{EventType: "compaction_end", CompactionError: "Compaction failed: boom"})
 	if text := containerText(o.chat); !strings.Contains(text, "Compaction failed: boom") {
 		t.Errorf("error notice missing, got %q", text)
 	}

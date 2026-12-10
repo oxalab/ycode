@@ -30,6 +30,11 @@ type llmServer struct {
 	mu     sync.Mutex
 	got    []map[string]any
 	script []chunkGen
+	// failFrom makes every request at index >= failFrom fail with HTTP 500
+	// (compaction error-path tests). Index-based alone would only kill the
+	// first attempt — the provider's retry would land on the next script slot
+	// (or the benign script-exhausted default) and succeed. Negative = off.
+	failFrom int
 }
 
 // newLLMServer starts the scripted provider endpoint. The models.json baseUrl
@@ -37,7 +42,7 @@ type llmServer struct {
 // URL verbatim).
 func newLLMServer(t *testing.T, script ...chunkGen) *llmServer {
 	t.Helper()
-	s := &llmServer{script: script}
+	s := &llmServer{script: script, failFrom: -1}
 	s.srv = httptest.NewServer(http.HandlerFunc(s.handle))
 	t.Cleanup(s.srv.Close)
 	return s
@@ -68,12 +73,25 @@ func (s *llmServer) handle(w http.ResponseWriter, r *http.Request) {
 	s.mu.Lock()
 	idx := len(s.got)
 	s.got = append(s.got, body)
-	var chunks []string
-	if idx < len(s.script) {
-		chunks = s.script[idx](body)
+	fail := s.failFrom >= 0 && idx >= s.failFrom
+	var gen chunkGen
+	if !fail && idx < len(s.script) {
+		gen = s.script[idx]
 	}
 	s.mu.Unlock()
 
+	// The script runs OUTSIDE s.mu — a script that calls t.Fatalf Goexits its
+	// goroutine, and Goexit has no chance to release a lock held across the
+	// call (that deadlocked the whole server once already).
+	var chunks []string
+	if gen != nil {
+		chunks = gen(body)
+	}
+
+	if fail {
+		http.Error(w, "e2e scripted failure", http.StatusInternalServerError)
+		return
+	}
 	w.Header().Set("Content-Type", "text/event-stream")
 	fl, _ := w.(http.Flusher)
 	if idx >= len(s.script) || chunks == nil {
@@ -108,6 +126,18 @@ func toolCallChunks(id, name, argsJSON string) []string {
 		fmt.Sprintf(`{"id":"e2e","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":%q,`+
 			`"function":{"name":%q,"arguments":%q}}]},"finish_reason":null}]}`, id, name, argsJSON),
 		`{"id":"e2e","choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}`,
+	}
+}
+
+// usageChunks is textChunks whose final chunk also carries top-level usage —
+// the provider parses it (openai-completions.go:928-950) into the assistant
+// message, and compaction's ShouldCompact reads TotalTokens =
+// (prompt−cache)+completion. This is the deterministic auto-compaction trigger.
+func usageChunks(text string, promptTokens, completionTokens int) []string {
+	return []string{
+		fmt.Sprintf(`{"id":"e2e","choices":[{"index":0,"delta":{"content":%q},"finish_reason":null}]}`, text),
+		fmt.Sprintf(`{"id":"e2e","choices":[{"index":0,"delta":{},"finish_reason":"stop"}],`+
+			`"usage":{"prompt_tokens":%d,"completion_tokens":%d}}`, promptTokens, completionTokens),
 	}
 }
 

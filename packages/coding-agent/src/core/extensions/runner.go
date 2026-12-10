@@ -465,6 +465,16 @@ func (r *ExtensionRunner) CreateCommandContext() map[string]any {
 	return ctx
 }
 
+// sessionBeforeEvents are the events whose handler RESULTS carry meaning
+// beyond cancel (TS runner.ts:671 isSessionBeforeEvent): the last non-empty
+// handler result is returned to the caller, cancel short-circuits.
+var sessionBeforeEvents = map[string]bool{
+	"session_before_switch":  true,
+	"session_before_fork":    true,
+	"session_before_compact": true,
+	"session_before_tree":    true,
+}
+
 func (r *ExtensionRunner) Emit(ctx context.Context, event any) (any, error) {
 	extCtx := r.CreateContext()
 
@@ -473,6 +483,11 @@ func (r *ExtensionRunner) Emit(ctx context.Context, event any) (any, error) {
 		return nil, nil
 	}
 	eventType, _ := eventMap["type"].(string)
+
+	// TS runner.ts:680-712: for session_before_* events the last non-empty
+	// handler result is captured and returned (cancel short-circuits) — a
+	// handler may supply e.g. {compaction: {...}} for session_before_compact.
+	var captured map[string]any
 
 	for _, ext := range r.extensions {
 		handlers, ok := ext.Handlers[eventType]
@@ -496,10 +511,16 @@ func (r *ExtensionRunner) Emit(ctx context.Context, event any) (any, error) {
 				if cancelled, _ := resultMap["cancel"].(bool); cancelled {
 					return result, nil
 				}
+				if sessionBeforeEvents[eventType] && resultMap != nil {
+					captured = resultMap
+				}
 			}
 		}
 	}
 
+	if captured != nil {
+		return captured, nil
+	}
 	return nil, nil
 }
 

@@ -90,15 +90,20 @@ func RunRPCMode(runtimeHost *core.AgentSessionRuntime) error {
 
 	srv.registerSignalHandlers()
 
-	// Read commands line-by-line; EOF triggers a clean shutdown. Each line
-	// dispatches on its own goroutine (TS: `void handleInputLine(line)`,
-	// rpc-mode.ts:744) so a blocking handler (bash, compact, a dialog-bound
-	// switch) can't starve the reader — abort_bash preempts in-flight work.
-	// Responses interleave on stdout via outputMu, as in the TS.
+	// Read commands line-by-line; EOF triggers a clean shutdown. Lines run
+	// through ONE dispatcher goroutine in arrival order: TS's
+	// `void handleInputLine(line)` (rpc-mode.ts:744) is fire-and-forget for the
+	// PROMISE, but a JS async fn's SYNCHRONOUS prefix still executes in arrival
+	// order on the single thread — back-to-back steer/follow_up commands queue
+	// FIFO. Go goroutines per line reorder that (observed live: three queued
+	// messages reached the agent's steering queue inverted, so the post-tool
+	// drain delivered steer #2 before steer #1). Only the genuinely
+	// long-running commands (a compaction summarize, a shell, dialog-bound
+	// session switches — and the aborts, whose whole point is preemption) go to
+	// their own goroutine, so they can't starve the dispatcher. Responses
+	// interleave on stdout via outputMu, as in the TS.
 	go func() {
-		_ = AttachJSONLLineReader(os.Stdin, func(line string) {
-			go srv.handleLine(line)
-		})
+		_ = AttachJSONLLineReader(os.Stdin, srv.dispatchLine)
 		srv.shutdown(0)
 	}()
 
@@ -108,16 +113,16 @@ func RunRPCMode(runtimeHost *core.AgentSessionRuntime) error {
 
 // rpcServer holds the shared, mutable RPC-mode state.
 type rpcServer struct {
-	runtimeHost    *core.AgentSessionRuntime
-	session        *core.AgentSession
-	unsubscribe    func()
-	out            io.Writer // stdout in production; injectable for tests
-	outputMu       sync.Mutex // serializes stdout writes (events + responses + UI requests)
-	pendingMu      sync.Mutex // guards pending
-	pending        map[string]chan RpcExtensionUIResponse
-	idCounter      uint64 // atomic — request IDs
-	shutdownFlag   int32  // atomic — set by the extension shutdown handler
-	shuttingDown   int32  // atomic — guards shutdown re-entrancy
+	runtimeHost  *core.AgentSessionRuntime
+	session      *core.AgentSession
+	unsubscribe  func()
+	out          io.Writer  // stdout in production; injectable for tests
+	outputMu     sync.Mutex // serializes stdout writes (events + responses + UI requests)
+	pendingMu    sync.Mutex // guards pending
+	pending      map[string]chan RpcExtensionUIResponse
+	idCounter    uint64 // atomic — request IDs
+	shutdownFlag int32  // atomic — set by the extension shutdown handler
+	shuttingDown int32  // atomic — guards shutdown re-entrancy
 }
 
 // output serializes a value as a JSON line to stdout.
@@ -299,6 +304,49 @@ func (s *rpcServer) dialog(req RpcExtensionUIRequest, timeoutMs int) (RpcExtensi
 
 // handleLine parses one JSON line: an extension_ui_response is routed to its
 // waiting dialog; anything else is dispatched as a command.
+// asyncCommands may block for seconds or wait on a dialog: a compaction
+// summarize, a shell command, session switches/forks (extension_ui_request
+// round-trips) — plus the aborts, which must preempt even a future blocking
+// handler. Everything else runs INLINE on the dispatcher goroutine (arrival
+// order = TS sync-prefix ordering; see RunRPCMode).
+var asyncCommands = map[string]bool{
+	CmdPrompt:        true, // already spawns its own goroutine internally
+	CmdCompact:       true,
+	CmdBash:          true,
+	CmdAbort:         true,
+	CmdAbortBash:     true,
+	CmdSwitchSession: true,
+	CmdFork:          true,
+	CmdClone:         true,
+	CmdNewSession:    true,
+}
+
+// dispatchLine runs every stdin line in arrival order on the dispatcher
+// goroutine; commands in asyncCommands hop to their own goroutine instead.
+func (s *rpcServer) dispatchLine(line string) {
+	var head struct {
+		Type string `json:"type"`
+	}
+	if err := json.Unmarshal([]byte(line), &head); err != nil {
+		s.output(NewErrorResponse("", "parse", "Failed to parse command: "+err.Error()))
+		return
+	}
+	// UI replies unblock a waiting dialog — always inline (fast, non-blocking).
+	if head.Type == ExtUIResponseType {
+		var resp RpcExtensionUIResponse
+		if err := json.Unmarshal([]byte(line), &resp); err != nil {
+			return
+		}
+		s.routeUIResponse(resp)
+		return
+	}
+	if asyncCommands[head.Type] {
+		go s.handleLine(line)
+		return
+	}
+	s.handleLine(line)
+}
+
 func (s *rpcServer) handleLine(line string) {
 	var head struct {
 		Type string `json:"type"`
@@ -359,7 +407,7 @@ func (s *rpcServer) handleCommand(cmd RpcCommand) *RpcResponse {
 		go func() {
 			preflightSucceeded := false
 			err := sess.Prompt(cmd.Message, &core.PromptOptions{
-				Images:           imagesToAny(cmd.Images),
+				Images:            imagesToAny(cmd.Images),
 				StreamingBehavior: cmd.StreamingBehavior,
 				Source:            extensions.InputSourceRPC,
 				PreflightResult: func(didSucceed bool) {
@@ -606,7 +654,7 @@ func (s *rpcServer) buildState(session *core.AgentSession) RpcSessionState {
 		SessionName:           session.GetSessionName(),
 		AutoCompactionEnabled: session.IsAutoCompactionEnabled(),
 		MessageCount:          len(session.Agent.Messages()),
-		PendingMessageCount:   0, // deferred — no queue-length getter (see file header)
+		PendingMessageCount:   session.PendingMessageCount(),
 	}
 }
 

@@ -59,7 +59,7 @@ func writeExtension(t *testing.T, sentinel string) string {
   var BIN = "__BIN__";
 
   pi.on("session_start", function (event, ctx) {
-    ctx.ui.notify("e2e-loaded");
+    ctx.ui.notify("e2e-loaded:" + (event && event.reason ? event.reason : "?"));
     var w = __SHELLCMD__;
     ctx.ui.notify("LOADED_WRITE:" + w.code);
   });
@@ -70,10 +70,16 @@ func writeExtension(t *testing.T, sentinel string) string {
     description: "Reports its bridge shape",
     parameters: {
       type: "object",
-      properties: { target: { type: "string", description: "who to ping" } },
+      properties: {
+        target: { type: "string", description: "who to ping" },
+        sleepMs: { type: "number", description: "busy-wait before answering (keeps the tool in flight)" }
+      },
       required: ["target"]
     },
     execute: function (toolCallId, params, signal, onUpdate, ctx) {
+      var sleepMs = params && params.sleepMs ? params.sleepMs : 0;
+      var until = Date.now() + sleepMs;
+      while (Date.now() < until) {}
       var info = {
         idPrefix: String(toolCallId).slice(0, 5),
         params: params,

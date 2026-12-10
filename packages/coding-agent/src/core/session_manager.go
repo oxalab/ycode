@@ -630,6 +630,12 @@ type SessionManager struct {
 func NewSessionManager(cwd, sessionDir string) *SessionManager {
 	if sessionDir == "" {
 		sessionDir = GetDefaultSessionDir(cwd, "")
+	} else {
+		// TS constructor parity (session-manager.ts:685-689): an explicit
+		// session dir is created here — without this, persistEntry's
+		// OpenFile(O_CREATE) fails silently and NOTHING ever persists for
+		// custom --session-dir / YCODE_CODING_AGENT_SESSION_DIR setups.
+		os.MkdirAll(sessionDir, 0o755)
 	}
 	sm := &SessionManager{
 		cwd:            cwd,

@@ -69,7 +69,7 @@ type AgentSessionEvent struct {
 	CompactionResult 	*compaction.CompactionResult
 	CompactionAborted 	bool
 	CompactionWillRetry bool
-	ComapctionError 	string
+	CompactionError 	string
 
 	// Session info
 	SessionName 	string

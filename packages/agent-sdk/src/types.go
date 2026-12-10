@@ -310,6 +310,10 @@ type AgentState interface {
 	FollowUpMode() QueueMode
 	// HasQueuedMessages returns true if either queue has pending items.
 	HasQueuedMessages() bool
+	// SteeringQueueLen returns the number of queued steering messages.
+	SteeringQueueLen() int
+	// FollowUpQueueLen returns the number of queued follow-up messages.
+	FollowUpQueueLen() int
 	// ClearAllQueues removes all pending steering and follow-up messages.
 	ClearAllQueues()
 

@@ -168,11 +168,16 @@ func runLoop(
 			// Stream Assistant response
 			message, err := streamAssistantResponse(*currentContext, config, signal, emit, streamFn)
 			if err != nil {
-				// Handle error
+				// Handle error: push the failure message and settle the turn.
+				// agent_end is NOT emitted here — both stream-error and
+				// aborted-stop paths return nil, and RunAgentLoop /
+				// RunAgentLoopContinue emit agent_end exactly once at the run
+				// boundary. Emitting here too fired agent_end twice for one
+				// aborted run (TS emits once: the loop throws and
+				// handleRunFailure owns the single agent_end, agent.ts:487).
 				errorMsg := createErrorMessage(config, err.Error(), signal)
 				*newMessages = append(*newMessages, errorMsg)
 				emit(NewTurnEndEvent(errorMsg, []llm.ToolResultMessage[any]{}))
-				emit(NewAgentEndEvent(*newMessages))
 				return nil
 			}
 			*newMessages = append(*newMessages, message)
@@ -184,8 +189,10 @@ func runLoop(
 			// agent-loop.ts:313-346).
 			currentContext.Messages = append(currentContext.Messages, message)
 			if message.StopReason == llm.StopReasonError || message.StopReason == llm.StopReasonAborted {
+				// Turn settled with a terminal stop reason — the run boundary
+				// (RunAgentLoop / RunAgentLoopContinue) emits the single
+				// agent_end; see the stream-error path above.
 				emit(NewTurnEndEvent(message, []llm.ToolResultMessage[any]{}))
-				emit(NewAgentEndEvent(*newMessages))
 				return nil
 			}
 
