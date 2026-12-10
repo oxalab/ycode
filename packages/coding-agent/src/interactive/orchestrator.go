@@ -176,7 +176,19 @@ func NewOrchestrator(opts Options) *Orchestrator {
 	// extension commands + skills, matching reference interactive-mode.ts:513.
 	editor.SetAutocompleteProvider(buildAutocompleteProvider(opts.Runtime.Cwd(), o.session, o.fdPath))
 
+	o.applyTerminalSettings()
+
 	return o
+}
+
+// applyTerminalSettings pushes settings-backed engine flags into the TUI. TS
+// applies clearOnShrink at construction, on session rebind and on reload
+// (interactive-mode.ts:364, 1551, 4837); the Go call sites mirror those three.
+func (o *Orchestrator) applyTerminalSettings() {
+	if o.settings == nil {
+		return
+	}
+	o.engine.SetClearOnShrink(o.settings.GetClearOnShrink())
 }
 
 // Run starts the engine and blocks until Stop (Ctrl+C / Ctrl+D on empty editor).

@@ -573,6 +573,17 @@ func (sm *SettingsManager) GetShowImages() bool {
 	return true
 }
 
+// GetClearOnShrink mirrors TS getClearOnShrink (settings-manager.ts:936-942):
+// terminal.clearOnShrink wins when set (even false), else PI_CLEAR_ON_SHRINK=1.
+func (sm *SettingsManager) GetClearOnShrink() bool {
+	sm.mu.Lock()
+	defer sm.mu.Unlock()
+	if sm.settings.Terminal != nil && sm.settings.Terminal.ClearOnShrink != nil {
+		return *sm.settings.Terminal.ClearOnShrink
+	}
+	return os.Getenv("PI_CLEAR_ON_SHRINK") == "1"
+}
+
 func (sm *SettingsManager) GetBlockImages() bool {
 	sm.mu.Lock()
 	defer sm.mu.Unlock()

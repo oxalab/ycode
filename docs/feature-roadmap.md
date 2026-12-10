@@ -583,6 +583,40 @@ RPC edge commands are verified live; the eleven findings they exposed are fixed.
 
 ---
 
+## S1 — Misspelled settings keys (quietStartup / clearOnShrink) — ✅ RESOLVED (2026-12-10)
+
+**Ground truth going in**: two JSON tags in `core/settings_types.go` diverged from TS
+(settings-manager.ts:35,90): `Settings.QuietStartup` was `json:"queitStartup"` and
+`TerminalSettings.ClearOnShrink` was `json:"cleanOnShrink"`. A user's `quietStartup` /
+`terminal.clearOnShrink` was silently ignored. clearOnShrink was doubly dead: no Go
+getter existed and the live pi-tui engine only read `PI_CLEAR_ON_SHRINK`
+(tui/engine.go). No legacy-key migration needed: Go has no setters for either key, so it
+never wrote the misspellings.
+
+**Fix**:
+- Tags corrected to `quietStartup` / `clearOnShrink`.
+- `SettingsManager.GetClearOnShrink()`: TS order (settings-manager.ts:936-942). The
+  setting wins when present, even `false`; otherwise `PI_CLEAR_ON_SHRINK=1`.
+- `Orchestrator.applyTerminalSettings()` pushes it into the engine at the three TS sites:
+  construction (interactive-mode.ts:364), `rebindSession` (:1551) and after a successful
+  `/reload` (:4837). It is called OUTSIDE `engine.Mutate`, because `SetClearOnShrink`
+  takes `renderMu`, which `Mutate` already holds (calling it inside would deadlock).
+- `tui.TUI.ClearOnShrink()`: a read accessor for tests, following the `FullRedraws`
+  precedent.
+
+**Tests**: `TestQuietStartupReadsTSKey`, `TestClearOnShrinkReadsTerminalKey` (4-case
+precedence table), `TestApplyTerminalSettingsClearOnShrink` and
+`TestApplyTerminalSettingsNilSettings`. **Mutation-verified** (`-count=3`, all killed):
+M1 revert quietStartup tag; M2 revert clearOnShrink tag; M3 drop env fallback; M4 env
+beats setting; M5 drop the engine push. The rebind and reload call sites were verified by
+reading only; they can't be killed by a unit test without a runtime.
+
+**Residuals**: no `SetQuietStartup`/`SetClearOnShrink`, so the live `/settings` selector
+still omits both toggles (deliberately, per interactive/settings_selector.go header). The
+legacy Bubble-Tea path (`YCODE_TUI=bt`) still doesn't apply clearOnShrink.
+
+---
+
 ## Working agreements (unchanged from the audit)
 
 One story per turn, triggered by the user; EnterPlanMode approval before code; read the TS

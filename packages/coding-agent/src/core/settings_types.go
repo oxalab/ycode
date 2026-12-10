@@ -35,7 +35,7 @@ type RetrySettings struct {
 type TerminalSettings struct {
 	ShowImages 		*bool `json:"showImages,omitempty"`
 	ImageWidthCells *int  `json:"imageWidthCells,omitempty"`
-	ClearOnShrink 	*bool `json:"cleanOnShrink,omitempty"`
+	ClearOnShrink 	*bool `json:"clearOnShrink,omitempty"`
 	ShowTerminalProgress *bool `json:"showTerminalProgress,omitempty"`
 }
 
@@ -83,7 +83,7 @@ type Settings struct {
 	Retry 					*RetrySettings 	`json:"retry,omitempty"`
 	HideThinkingBlock 		*bool 			`json:"hideThinkingBlock,omitempty"`
 	ShellPath 				*string 		`json:"shellPath,omitempty"`
-	QuietStartup 			*bool 			`json:"queitStartup,omitempty"`
+	QuietStartup 			*bool 			`json:"quietStartup,omitempty"`
 	ShellCommandPrefix 		*string 		`json:"shellCommandPrefix,omitempty"`
 	NpmCommand 				[]string 		`json:"npmCommand,omitempty"`
 	CollapseChangelog 		*bool 			`json:"collapseChangelog,omitempty"`

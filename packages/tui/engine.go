@@ -132,6 +132,13 @@ func (t *TUI) SetClearOnShrink(enabled bool) {
 	t.renderMu.Unlock()
 }
 
+// ClearOnShrink reports whether full redraw on shrink is enabled (for tests).
+func (t *TUI) ClearOnShrink() bool {
+	t.renderMu.Lock()
+	defer t.renderMu.Unlock()
+	return t.clearOnShrink
+}
+
 // SetFocus focuses a component (basic; overlay-restore FSM arrives in P5c).
 func (t *TUI) SetFocus(c Component) {
 	t.renderMu.Lock()
