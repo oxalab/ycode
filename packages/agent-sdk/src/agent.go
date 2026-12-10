@@ -9,7 +9,7 @@ import (
 	"ycode/packages/llm/src"
 )
 
-func defaultConvertToLlm(messages []AgentMessage) ([]llm.Message, error){
+func defaultConvertToLlm(messages []AgentMessage) ([]llm.Message, error) {
 	var result []llm.Message
 	for _, msg := range messages {
 		switch m := msg.(type) {
@@ -25,53 +25,73 @@ func defaultConvertToLlm(messages []AgentMessage) ([]llm.Message, error){
 }
 
 var defaultModel = llm.Model[llm.Api]{
-	ID: 		"unknown",
-	Name: 		"unknown",
-	Api: 		"unknown",
-	Provider: 	"unknown",
-	BaseURL: 	"unknown",
-	Reasoning:  false,
-	Input: 		[]llm.InputType{},
-	Cost: 		llm.ModelCost{},
+	ID:            "unknown",
+	Name:          "unknown",
+	Api:           "unknown",
+	Provider:      "unknown",
+	BaseURL:       "unknown",
+	Reasoning:     false,
+	Input:         []llm.InputType{},
+	Cost:          llm.ModelCost{},
 	ContextWindow: 0,
-	MaxTokens: 	0,
+	MaxTokens:     0,
 }
 
 var emptyUsage = llm.Usage{
-    Input:       0,
-    Output:      0,
-    CacheRead:   0,
-    CacheWrite:  0,
-    TotalTokens: 0,
+	Input:       0,
+	Output:      0,
+	CacheRead:   0,
+	CacheWrite:  0,
+	TotalTokens: 0,
 }
-
 
 // --- Pending Message Queue ---
 type PendingMessageQueue struct {
+	// mu: Enqueue arrives from the RPC dispatcher goroutine while the agent
+	// loop Drains — unsynchronized slice access raced (and could even lose an
+	// append).
+	mu       sync.Mutex
 	messages []AgentMessage
-	mode 	 QueueMode
+	mode     QueueMode
 }
 
 func NewPendingMessageQueue(mode QueueMode) *PendingMessageQueue {
 	return &PendingMessageQueue{
-		messages: 	[]AgentMessage{},
-		mode: 		mode,
+		messages: []AgentMessage{},
+		mode:     mode,
 	}
 }
 
 func (q *PendingMessageQueue) Enqueue(message AgentMessage) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
 	q.messages = append(q.messages, message)
 }
 
 func (q *PendingMessageQueue) HasItems() bool {
+	q.mu.Lock()
+	defer q.mu.Unlock()
 	return len(q.messages) > 0
 }
 
+// Len returns the number of queued messages (get_state.pendingMessageCount).
+func (q *PendingMessageQueue) Len() int {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	return len(q.messages)
+}
+
+// Clear empties the queue. (The body was historically empty — every Clear
+// caller, including Agent.Reset, silently kept its queued messages.)
 func (q *PendingMessageQueue) Clear() {
- 
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	q.messages = []AgentMessage{}
 }
 
 func (q *PendingMessageQueue) Drain() []AgentMessage {
+	q.mu.Lock()
+	defer q.mu.Unlock()
 	if q.mode == QueueModeAll {
 		drained := make([]AgentMessage, len(q.messages))
 		copy(drained, q.messages)
@@ -90,39 +110,38 @@ func (q *PendingMessageQueue) Drain() []AgentMessage {
 // --- activeRun ---
 type activeRun struct {
 	cancel context.CancelFunc
-	done chan struct{}
+	done   chan struct{}
 	// ctx is this run's abort context (TS agent.signal); read by Signal().
 	ctx context.Context
 }
 
 // --- AgentOptions ---
 type AgentOptions struct {
-	InititalState   	*PartialAgentState
-	ConvertToLlm 		func(messages []AgentMessage) ([]llm.Message, error)
-	TransformContext 	func(messages []AgentMessage, signal context.Context) ([]AgentMessage, error)
-	StreamFn 			StreamFn
-	GetApiKey 			func(provider string) (string, error)
-	OnPayload 			func(payload []byte)
-	OnResponse 			func(response *llm.StreamOptions)
-	BeforeToolCall 		func(ctx BeforeToolCallContext, signal context.Context) (*BeforeToolCallResult, error)
-	AfterToolCall 		func(ctx AfterToolCallContext, signal context.Context) (*AfterToolCallResult, error)
-	SteeringMode 		QueueMode
-	FollowUpMode 		QueueMode
-	SessionID 			string
-	ThinkingBudgets 	*llm.ThinkingBudgets
-	Transport 			llm.Transport
-	MaxRetryDelayMs     int
-	ToolExecution 		ToolExecutionMode
+	InititalState    *PartialAgentState
+	ConvertToLlm     func(messages []AgentMessage) ([]llm.Message, error)
+	TransformContext func(messages []AgentMessage, signal context.Context) ([]AgentMessage, error)
+	StreamFn         StreamFn
+	GetApiKey        func(provider string) (string, error)
+	OnPayload        func(payload []byte)
+	OnResponse       func(response *llm.StreamOptions)
+	BeforeToolCall   func(ctx BeforeToolCallContext, signal context.Context) (*BeforeToolCallResult, error)
+	AfterToolCall    func(ctx AfterToolCallContext, signal context.Context) (*AfterToolCallResult, error)
+	SteeringMode     QueueMode
+	FollowUpMode     QueueMode
+	SessionID        string
+	ThinkingBudgets  *llm.ThinkingBudgets
+	Transport        llm.Transport
+	MaxRetryDelayMs  int
+	ToolExecution    ToolExecutionMode
 }
 
 type PartialAgentState struct {
-	SystemPrompt 	string
-	Model 			*llm.Model[llm.Api]
-	ThinkingLevel 	ThinkingLevel
-	Tools 			[]AgentTool[any]
-	Messages  	  	[]AgentMessage
+	SystemPrompt  string
+	Model         *llm.Model[llm.Api]
+	ThinkingLevel ThinkingLevel
+	Tools         []AgentTool[any]
+	Messages      []AgentMessage
 }
-
 
 // --- Agent ---
 
@@ -130,39 +149,39 @@ type Agent struct {
 	mu sync.RWMutex
 
 	// Mutable state (Alterable State)
-	systemPrompt  	 string
-	model 			 llm.Model[llm.Api]
-	thinkingLevel 	 ThinkingLevel
-	tools 			 []AgentTool[any]
-	messages 		 []AgentMessage
-	isStreaming 	 bool
+	systemPrompt     string
+	model            llm.Model[llm.Api]
+	thinkingLevel    ThinkingLevel
+	tools            []AgentTool[any]
+	messages         []AgentMessage
+	isStreaming      bool
 	streamingMessage AgentMessage
 	pendingToolCalls map[string]bool
-	errorMessage 	 string
+	errorMessage     string
 
 	// Callbacks
-	convertToLlm 	 func(messages []AgentMessage) ([]llm.Message, error)
+	convertToLlm     func(messages []AgentMessage) ([]llm.Message, error)
 	transformContext func(messages []AgentMessage, signal context.Context) ([]AgentMessage, error)
-	streamFn 		 StreamFn
-	getApiKey 		 func(provider string) (string, error)
-	onPayload 		 func(payload []byte)
-	onResponse 		 func(response *llm.StreamOptions)
-	beforeToolCall 	 func(ctx BeforeToolCallContext, signal context.Context) (*BeforeToolCallResult, error)
-	afterToolCall 	 func(ctx AfterToolCallContext, signal context.Context) (*AfterToolCallResult, error)
-	
+	streamFn         StreamFn
+	getApiKey        func(provider string) (string, error)
+	onPayload        func(payload []byte)
+	onResponse       func(response *llm.StreamOptions)
+	beforeToolCall   func(ctx BeforeToolCallContext, signal context.Context) (*BeforeToolCallResult, error)
+	afterToolCall    func(ctx AfterToolCallContext, signal context.Context) (*AfterToolCallResult, error)
+
 	// Session config
-	sessionID 		 string
-	thinkingBudgets  *llm.ThinkingBudgets
-	transport 		 llm.Transport
-	maxRetryDelayMs  int
-	toolExecution 	 ToolExecutionMode
+	sessionID       string
+	thinkingBudgets *llm.ThinkingBudgets
+	transport       llm.Transport
+	maxRetryDelayMs int
+	toolExecution   ToolExecutionMode
 
 	// Queues
-	steeringQueue 	 *PendingMessageQueue
-	followUpQueue    *PendingMessageQueue
+	steeringQueue *PendingMessageQueue
+	followUpQueue *PendingMessageQueue
 
 	// Listeners
-	listeners 		 []func(event AgentEvent, signal context.Context) error
+	listeners []func(event AgentEvent, signal context.Context) error
 
 	// Active run
 	run *activeRun
@@ -225,34 +244,33 @@ func NewAgent(options AgentOptions) *Agent {
 			}
 			return ""
 		}(),
-		model: 		   	model,
-		thinkingLevel:	thinkingLevel,
-		tools: 			tools,
-		messages: 		messages,
-		isStreaming:  	false,
+		model:            model,
+		thinkingLevel:    thinkingLevel,
+		tools:            tools,
+		messages:         messages,
+		isStreaming:      false,
 		pendingToolCalls: make(map[string]bool),
 
-		convertToLlm: 	convertToLlm,
+		convertToLlm:     convertToLlm,
 		transformContext: options.TransformContext,
-		streamFn: 		options.StreamFn,
-		getApiKey: 		options.GetApiKey,
-		onPayload: 		options.OnPayload,
-		onResponse: 	options.OnResponse,
-		beforeToolCall: options.BeforeToolCall,
-		afterToolCall:  options.AfterToolCall,
+		streamFn:         options.StreamFn,
+		getApiKey:        options.GetApiKey,
+		onPayload:        options.OnPayload,
+		onResponse:       options.OnResponse,
+		beforeToolCall:   options.BeforeToolCall,
+		afterToolCall:    options.AfterToolCall,
 
-		sessionID: 		options.SessionID,
+		sessionID:       options.SessionID,
 		thinkingBudgets: options.ThinkingBudgets,
-		transport: 		transport,
+		transport:       transport,
 		maxRetryDelayMs: options.MaxRetryDelayMs,
-		toolExecution: 	toolExecution,
+		toolExecution:   toolExecution,
 
-		steeringQueue: 	NewPendingMessageQueue(steeringMode),
-		followUpQueue: 	NewPendingMessageQueue(followUpMode),
-		listeners: 		[]func(event AgentEvent, signal context.Context) error{},
+		steeringQueue: NewPendingMessageQueue(steeringMode),
+		followUpQueue: NewPendingMessageQueue(followUpMode),
+		listeners:     []func(event AgentEvent, signal context.Context) error{},
 	}
 }
-
 
 // --- Subscribe ---
 
@@ -339,21 +357,20 @@ func (a *Agent) ErrorMessage() string {
 	return a.errorMessage
 }
 
-
 // --- State Setters ---
-func (a *Agent) SetSystemPrompt(prompt string)  {
+func (a *Agent) SetSystemPrompt(prompt string) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	a.systemPrompt = prompt
 }
 
-func (a *Agent) SetModel(model llm.Model[llm.Api])  {
+func (a *Agent) SetModel(model llm.Model[llm.Api]) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	a.model = model
 }
 
-func (a *Agent) SetThinkingLevel(level ThinkingLevel)  {
+func (a *Agent) SetThinkingLevel(level ThinkingLevel) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	a.thinkingLevel = level
@@ -411,6 +428,16 @@ func (a *Agent) FollowUpMode() QueueMode {
 
 // --- Queue Operations ---
 
+// SteeringQueueLen returns the number of queued steering messages.
+func (a *Agent) SteeringQueueLen() int {
+	return a.steeringQueue.Len()
+}
+
+// FollowUpQueueLen returns the number of queued follow-up messages.
+func (a *Agent) FollowUpQueueLen() int {
+	return a.followUpQueue.Len()
+}
+
 func (a *Agent) Steer(message AgentMessage) {
 	a.steeringQueue.Enqueue(message)
 }
@@ -428,14 +455,13 @@ func (a *Agent) ClearFollowUpQueue() {
 }
 
 func (a *Agent) ClearAllQueues() {
-	a.ClearSteeringQueue();
+	a.ClearSteeringQueue()
 	a.ClearFollowUpQueue()
 }
 
 func (a *Agent) HasQueuedMessages() bool {
 	return a.steeringQueue.HasItems() || a.followUpQueue.HasItems()
 }
-
 
 // --- Abort / Wait --
 func (a *Agent) Abort() {
@@ -454,7 +480,6 @@ func (a *Agent) WaitForIdle() {
 		<-run.done
 	}
 }
-
 
 // --- Reset ---
 func (a *Agent) Reset() {
@@ -519,7 +544,7 @@ func (a *Agent) Continue(ctx context.Context) error {
 
 // --- Private Helpers ---
 
-func (a *Agent) normalizePromptInput(input interface{}, images []llm.ImageContent) []AgentMessage{
+func (a *Agent) normalizePromptInput(input interface{}, images []llm.ImageContent) []AgentMessage {
 	switch v := input.(type) {
 	case []AgentMessage:
 		return v
@@ -531,9 +556,9 @@ func (a *Agent) normalizePromptInput(input interface{}, images []llm.ImageConten
 			content = append(content, img)
 		}
 		return []AgentMessage{llm.UserMessage{
-			Role: 		llm.RoleUser,
-			Content: 	content,
-			Timestamp: 	time.Now().UnixMilli(),
+			Role:      llm.RoleUser,
+			Content:   content,
+			Timestamp: time.Now().UnixMilli(),
 		}}
 	default:
 		return []AgentMessage{}
@@ -545,9 +570,9 @@ func (a *Agent) createContextSnapshot() AgentContext {
 	defer a.mu.RUnlock()
 
 	return AgentContext{
-		SystemPrompt: 	a.systemPrompt,
-		Messages: 		append([]AgentMessage{}, a.messages...),
-		Tools: 			append([]AgentTool[any]{}, a.tools...),
+		SystemPrompt: a.systemPrompt,
+		Messages:     append([]AgentMessage{}, a.messages...),
+		Tools:        append([]AgentTool[any]{}, a.tools...),
 	}
 }
 
@@ -556,23 +581,23 @@ func (a *Agent) createLoopConfig(skipInitialSteeringPoll bool) AgentLoopConfig {
 	defer a.mu.RUnlock()
 
 	return AgentLoopConfig{
-		Model: 			a.model,
-		Reasoning: 		a.thinkingLevel,
-		SessionID: 		a.sessionID,
-		ThinkingBudget: a.thinkingBudgets,
-		Transport: 		a.transport,
+		Model:           a.model,
+		Reasoning:       a.thinkingLevel,
+		SessionID:       a.sessionID,
+		ThinkingBudget:  a.thinkingBudgets,
+		Transport:       a.transport,
 		MaxRetryDelayMs: a.maxRetryDelayMs,
-		ToolExecution: 	a.toolExecution,
+		ToolExecution:   a.toolExecution,
 
-		ConvertToLlm: 	a.convertToLlm,
+		ConvertToLlm:     a.convertToLlm,
 		TransformContext: a.transformContext,
-		GetApiKey: 		a.getApiKey,
-		OnPayload: 		a.onPayload,
-		OnResponse: 	a.onResponse,
-		BeforeToolCall: a.beforeToolCall,
-		AfterToolCall: a.afterToolCall,
+		GetApiKey:        a.getApiKey,
+		OnPayload:        a.onPayload,
+		OnResponse:       a.onResponse,
+		BeforeToolCall:   a.beforeToolCall,
+		AfterToolCall:    a.afterToolCall,
 
-		GetSteeringMessages: func() ([]AgentMessage, error){
+		GetSteeringMessages: func() ([]AgentMessage, error) {
 			if skipInitialSteeringPoll {
 				skipInitialSteeringPoll = false
 				return []AgentMessage{}, nil
@@ -590,7 +615,12 @@ func (a *Agent) runPromptMessages(ctx context.Context, messages []AgentMessage) 
 		_, err := RunAgentLoop(
 			messages,
 			a.createContextSnapshot(),
-			a.createLoopConfig(true),
+			// false: the entry steering poll RUNS on prompt runs — TS passes
+			// skipInitialSteeringPoll only on the Continue path (agent.ts:347),
+			// where it drains the queue itself. With `true` here, a steer queued
+			// before the prompt (e.g. one that survived an abort) was delivered
+			// one LLM round late, after the prompt's own response.
+			a.createLoopConfig(false),
 			func(event AgentEvent) error {
 				return a.processEvents(event, runCtx)
 			},
@@ -657,7 +687,7 @@ func (a *Agent) runWithLifecycle(parentCtx context.Context, executor func(ctx co
 			a.run = nil
 			close(done)
 			a.mu.Unlock()
-		} ()
+		}()
 		runErr = executor(ctx)
 		if runErr != nil {
 			a.handleRunFailure(runErr, ctx.Err() != nil)
@@ -676,16 +706,16 @@ func (a *Agent) handleRunFailure(err error, aborted bool) {
 	}
 
 	errMsg := err.Error()
-	failureMessage := llm.AssistantMessage {
-		Role: 		llm.RoleAssistant,
-		Content: 	[]llm.ContentBlock{llm.TextContent{Type: "text", Text: ""}},
-		Api: 		a.model.Api,
-		Provider: 	a.model.Provider,
-		Model: 		a.model.ID,
-		Usage: 		emptyUsage,
-		StopReason: stopReason,
+	failureMessage := llm.AssistantMessage{
+		Role:         llm.RoleAssistant,
+		Content:      []llm.ContentBlock{llm.TextContent{Type: "text", Text: ""}},
+		Api:          a.model.Api,
+		Provider:     a.model.Provider,
+		Model:        a.model.ID,
+		Usage:        emptyUsage,
+		StopReason:   stopReason,
 		ErrorMessage: errMsg,
-		Timestamp:  time.Now().UnixMilli(),
+		Timestamp:    time.Now().UnixMilli(),
 	}
 	a.messages = append(a.messages, failureMessage)
 	a.errorMessage = errMsg
@@ -716,7 +746,7 @@ func (a *Agent) processEvents(event AgentEvent, signal context.Context) error {
 
 	// Notify Listeners
 	a.mu.RLock()
-	listeners := make([]func(event AgentEvent,signal context.Context) error, len(a.listeners))
+	listeners := make([]func(event AgentEvent, signal context.Context) error, len(a.listeners))
 	copy(listeners, a.listeners)
 	a.mu.RUnlock()
 

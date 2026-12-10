@@ -291,8 +291,15 @@ func (s *AgentSession) FollowUp(text string, images []any) error {
 }
 
 func (s *AgentSession) queueSteer(text string, images []any) {
+	s.queueMu.Lock()
 	s.steeringMessages = append(s.steeringMessages, text)
-	s.emitQueueUpdate()
+	steering, followUp := s.queueSnapshotLocked()
+	s.queueMu.Unlock()
+	// The snapshot is atomic with the append: the agentEventQueue consumer
+	// drains these mirrors on message_start on another goroutine, and a
+	// queue_update that races the drain would announce a delivered message
+	// with an empty list (TS queueSteer + emit are one synchronous block).
+	s.emitQueueUpdateSlices(steering, followUp)
 	// Build content with images attached (reference agent-session.ts:1217-1246
 	// appends image content blocks to queued steering messages).
 	s.Agent.Steer(llm.UserMessage{
@@ -303,8 +310,12 @@ func (s *AgentSession) queueSteer(text string, images []any) {
 }
 
 func (s *AgentSession) queueFollowUp(text string, images []any) {
+	s.queueMu.Lock()
 	s.followUpMessages = append(s.followUpMessages, text)
-	s.emitQueueUpdate()
+	steering, followUp := s.queueSnapshotLocked()
+	s.queueMu.Unlock()
+	// Same atomicity as queueSteer.
+	s.emitQueueUpdateSlices(steering, followUp)
 	// Same as queueSteer — images ride along on the queued message.
 	s.Agent.FollowUp(llm.UserMessage{
 		Role:      "user",

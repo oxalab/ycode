@@ -69,6 +69,53 @@ func sandboxEnv(sb *sandbox) []string {
 // Windows API involved accepts forward slashes).
 func slash(p string) string { return filepath.ToSlash(p) }
 
+// writeSettings drops a raw settings.json into the sandbox (shape hand-verified
+// against core/settings_types.go — e.g.
+// {"compaction":{"reserveTokens":400,"keepRecentTokens":200}}).
+func writeSettings(t *testing.T, sb *sandbox, rawJSON string) {
+	t.Helper()
+	if err := os.WriteFile(filepath.Join(sb.agentDir, "settings.json"), []byte(rawJSON), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// readSessionFile parses a session JSONL file into its records (record 0 is
+// the {"type":"session",...} header).
+func readSessionFile(t *testing.T, path string) []map[string]any {
+	t.Helper()
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read session file: %v", err)
+	}
+	var out []map[string]any
+	for _, line := range strings.Split(string(raw), "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		var m map[string]any
+		if err := json.Unmarshal([]byte(line), &m); err != nil {
+			t.Fatalf("session file line undecodable: %v (%q)", err, line)
+		}
+		out = append(out, m)
+	}
+	if len(out) == 0 || out[0]["type"] != "session" {
+		t.Fatalf("session file %s lacks a session header: %d records", path, len(out))
+	}
+	return out
+}
+
+// longText returns deterministic prose of ~n bytes (EstimateTokens = chars/4,
+// so ~n/4 estimated tokens — used to steer the compaction cut point).
+func longText(tag string, n int) string {
+	sentence := fmt.Sprintf("%s: the quick brown fox jumps over the lazy dog repeatedly. ", tag)
+	var sb strings.Builder
+	for sb.Len() < n {
+		sb.WriteString(sentence)
+	}
+	return strings.TrimSpace(sb.String()[:n])
+}
+
 // ============================================================================
 // RPC client
 // ============================================================================
@@ -108,13 +155,29 @@ func (b *syncBuffer) String() string {
 	return b.buf.String()
 }
 
-// startRPC spawns the binary in RPC mode with the e2e extension loaded.
-func startRPC(t *testing.T, sb *sandbox, extPath string) *rpcProc {
+// startRPC spawns the binary in RPC mode with the e2e extension loaded
+// (in-memory session). Extra args are appended verbatim.
+func startRPC(t *testing.T, sb *sandbox, extPath string, extraArgs ...string) *rpcProc {
 	t.Helper()
-	cmd := exec.Command(binaryPath,
-		"--mode", "rpc", "--offline", "--no-session",
+	return startRPCArgs(t, sb, extPath, append([]string{"--no-session"}, extraArgs...))
+}
+
+// startRPCSession is startRPC WITHOUT --no-session, so the binary persists a
+// session file under the sandbox session dir (extras like --session <path>
+// select/restore one).
+func startRPCSession(t *testing.T, sb *sandbox, extPath string, extraArgs ...string) *rpcProc {
+	t.Helper()
+	return startRPCArgs(t, sb, extPath, extraArgs)
+}
+
+func startRPCArgs(t *testing.T, sb *sandbox, extPath string, extraArgs []string) *rpcProc {
+	t.Helper()
+	args := append([]string{
+		"--mode", "rpc", "--offline",
 		"-e", extPath,
-		"--model", "e2e-llm/e2e-model")
+		"--model", "e2e-llm/e2e-model",
+	}, extraArgs...)
+	cmd := exec.Command(binaryPath, args...)
 	cmd.Dir = sb.projectDir
 	cmd.Env = sandboxEnv(sb)
 
@@ -175,6 +238,15 @@ func (p *rpcProc) decode(line string) map[string]any {
 	return m
 }
 
+// record appends a decoded line with its reception timestamp (dumpTrace shows
+// inter-event gaps; the key is ignored by every predicate).
+func (p *rpcProc) record(m map[string]any) {
+	m["_t"] = time.Now().Format("15:04:05.000")
+	p.mu.Lock()
+	p.history = append(p.history, m)
+	p.mu.Unlock()
+}
+
 // pumpUntil consumes stdout lines (recording them all) until pred matches a
 // decoded line or the deadline elapses. Returns the matching line map or nil.
 func (p *rpcProc) pumpUntil(pred func(map[string]any) bool, timeout time.Duration) map[string]any {
@@ -200,15 +272,118 @@ func (p *rpcProc) pumpUntil(pred func(map[string]any) bool, timeout time.Duratio
 				return nil
 			}
 			m := p.decode(line)
-			p.mu.Lock()
-			p.history = append(p.history, m)
-			p.mu.Unlock()
+			p.record(m)
 			if pred(m) {
 				return m
 			}
 		case <-time.After(remaining):
 			return nil
 		}
+	}
+}
+
+// countEvents counts how many recorded lines satisfy pred.
+func (p *rpcProc) countEvents(pred func(map[string]any) bool) int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	n := 0
+	for _, m := range p.history {
+		if pred(m) {
+			n++
+		}
+	}
+	return n
+}
+
+// waitEventN waits until pred has matched at least n events (counting the
+// history, so the ordinal is global). pumpUntil alone matches the FIRST
+// historical event — a second `agent_end` wait would return turn one's stale
+// event instantly and desync multi-turn scenarios.
+func (p *rpcProc) waitEventN(pred func(map[string]any) bool, n int, timeout time.Duration) bool {
+	deadline := time.Now().Add(timeout)
+	for {
+		if p.countEvents(pred) >= n {
+			return true
+		}
+		remaining := time.Until(deadline)
+		if remaining <= 0 {
+			return false
+		}
+		select {
+		case line, ok := <-p.lines:
+			if !ok {
+				return p.countEvents(pred) >= n
+			}
+			m := p.decode(line)
+			p.record(m)
+		case <-time.After(remaining):
+			return p.countEvents(pred) >= n
+		}
+	}
+}
+
+// dumpTrace t.Logs a compact classified view of everything the child printed:
+// consecutive identical event kinds collapse to "kind xN" (streaming chunks
+// would otherwise flood the log). Diagnostics for hangs/desyncs.
+func (p *rpcProc) dumpTrace(t *testing.T, tag string) {
+	t.Helper()
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	kind := func(m map[string]any) string {
+		if et, ok := m["EventType"].(string); ok {
+			k := "event:" + et
+			if et == "message_end" || et == "message_start" {
+				if s, ok := m["Message"].(map[string]any); ok {
+					txt := fmt.Sprintf("%v", s["content"])
+					if len(txt) > 40 {
+						txt = txt[:40]
+					}
+					k += fmt.Sprintf(" role=%v text≈%q", s["role"], txt)
+				}
+			}
+			return k
+		}
+		switch m["type"] {
+		case "response":
+			return fmt.Sprintf("response(id=%v cmd=%v success=%v)", m["id"], m["command"], m["success"])
+		default:
+			return fmt.Sprintf("line:%v", m["type"])
+		}
+	}
+	var prev string
+	n := 0
+	first, last := "", ""
+	flush := func() {
+		if n > 0 {
+			if first == last {
+				t.Logf("TRACE %s: %s x%d @%s", tag, prev, n, first)
+			} else {
+				t.Logf("TRACE %s: %s x%d @%s..%s", tag, prev, n, first, last)
+			}
+		}
+	}
+	for _, m := range p.history {
+		ts, _ := m["_t"].(string)
+		k := kind(m)
+		if k == prev {
+			n++
+			last = ts
+			continue
+		}
+		flush()
+		prev, n = k, 1
+		first, last = ts, ts
+	}
+	flush()
+}
+
+// waitAgentEndN waits for the nth agent_end event of the run.
+func (p *rpcProc) waitAgentEndN(t *testing.T, n int, timeout time.Duration) {
+	t.Helper()
+	if !p.waitEventN(func(m map[string]any) bool {
+		return m["EventType"] == "agent_end"
+	}, n, timeout) {
+		t.Fatalf("no agent_end #%d within %v; stderr:\n%s", n, timeout, p.stderr.String())
 	}
 }
 

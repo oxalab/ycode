@@ -452,6 +452,137 @@ exposed are fixed.**
 
 ---
 
+## E2 — e2e over session persistence, compaction, steering, RPC edge — ✅ RESOLVED (2026-12-10)
+
+E1 proved the harness finds real bugs; E2 pointed it at the surface E1 didn't cover. NEW
+scenarios (all live-binary + scripted SSE provider, always-on): **S8** session
+persistence/resume (persisted turn → JSONL header/entry asserts on disk → second process
+`--session <path>` sees the prior transcript → `new_session`/`switch_session` over RPC
+with the extension's `session_start` notify pinning reason "startup"/"new"/"resume");
+**S9 ×4** compaction — manual (settings profile `reserveTokens:400/keepRecentTokens:200`,
+summarize-request shape asserted on the wire, summary-first transcript rebuild, session
+file gains the compaction entry, second compact errors "Already compacted",
+post-compact turn wraps the summary), auto-threshold (final-chunk `usage` deterministic
+trigger; `set_auto_compaction false` suppresses), extension override
+(`session_before_compact` returns `{compaction:{…}}` → no LLM summarize call),
+error path (HTTP 500 on the summarize → `compaction_end` carries the error);
+**S7** steering/follow-up (two steers + a follow-up queued mid-tool-turn; arrival-order
+FIFO + one-at-a-time delivery across LLM rounds; follow-up only at would-stop; abort
+does NOT clear the queue — TS `clearQueue` is TUI-only — and the next prompt's entry
+poll delivers the survivor);
+**S10** RPC edge commands (unknown command correlates on `command` because the error
+reply's id is empty, the two honest "not yet supported" stubs, `set_session_name`,
+`get_session_stats`, `bash`). Harness grew: `startRPCSession`, `writeSettings`,
+`readSessionFile`, `longText`, `usageChunks` (final-chunk usage → deterministic
+auto-compaction), `failFrom` (fail ALL requests from an index — an index-only fail let
+the provider's RETRY land on a benign slot), ordinal waits (`waitEventN`/`waitAgentEndN`
+— a plain `pumpUntil` matches stale history and desyncs multi-run scenarios), and
+`dumpTrace` (classified event-line diagnostics that cracked this story's hang).
+
+**E2 exposed ELEVEN production findings, all fixed:**
+
+1. **F-A** — wire typo `ComapctionError` (event field; every compaction_end error
+   serialized under a misspelled key). Renamed `CompactionError` (emissions + TUI bridge
+   + interactive orchestrator + tests).
+2. **F-B** — `get_state.pendingMessageCount` hardwired 0. `PendingMessageQueue.Len()` +
+   `Agent.SteeringQueueLen/FollowUpQueueLen` + session `PendingMessageCount()` wired into
+   `buildState` (TS agent-session.ts:1366).
+3. **F-C** — the extension `session_before_compact` override was doubly dead: `Emit`
+   only ever returned `{cancel:true}` results, and the caller's
+   `m["compaction"].(*compaction.CompactionResult)` assert can never match a JS-bridged
+   map. Fix: `Emit` captures the last non-nil result for the four `session_before_*`
+   events with cancel short-circuit (TS runner.ts:680-712) + `compactionResultFromBridge`
+   converts the map (summary required; `FirstKeptEntry.ID`, tokensBefore, details).
+4. **F-D** — `PendingMessageQueue.Clear()` had an EMPTY body: `Agent.Reset`,
+   `ClearSteeringQueue/FollowUpQueue/AllQueues` all silently kept queued messages.
+5. **F-E** — compaction error strings were Go-invented casing; now TS-exact
+   ("Already compacted" / "Nothing to compact (session too small)").
+6. **F-H** — the provider stores streamed blocks as POINTERS (`*TextContent`
+   /`*ThinkingContent`/`*ToolCall`, mutated in place across deltas), and every
+   value-only type switch in the compaction package silently missed them: observed live
+   as EstimateTokens=0, `[Assistant]:` lines dropped from the conversation serialization,
+   and EMPTY summaries. Pointer twins added in `EstimateTokens`,
+   `extractTextFromContent`, `SerializeConversation`, `ExtractFileOpsFromMessage`
+   (+ `pointer_blocks_test.go` building the provider's actual shapes).
+7. **F-J** — an explicit (non-default) session dir was never created: the constructor
+   `MkdirAll` only ran on the default path (which `GetDefaultSessionDir` creates anyway)
+   and `persistEntry` swallows the open error — custom-dir embedders persisted NOTHING.
+   Constructor `os.MkdirAll` in the explicit branch (TS session-manager.ts:685-689) +
+   unit test.
+8. **F-K** — Prompt runs hardcoded `createLoopConfig(true)`, skipping the loop-entry
+   steering poll, so a steer that survived an abort was delivered one LLM round late;
+   TS passes `skipInitialSteeringPoll` only on the Continue path (agent.ts:347). Fixed
+   to `false`; pinned by `abort_resume_test.go` (steer survives abort → the NEXT
+   prompt's request carries it).
+9. **F-L** — an aborted run emitted `agent_end` TWICE: the loop's stream-error and
+   aborted-stop paths emitted agent_end AND returned nil, so the
+   `RunAgentLoop`/`RunAgentLoopContinue` boundary emitted a second one. TS emits exactly
+   one per run (the loop throws; `handleRunFailure` owns the single agent_end,
+   agent.ts:487). Downstream this also ran the session's retry/compaction checks twice
+   per failure. Inner emits removed; the boundary owns the emission.
+10. **F-M** — the session queue mirrors were a data race: `queueSteer/queueFollowUp`
+    (RPC goroutine) appended + snapshotted unlocked while the agentEventQueue consumer
+    reconciles them on `message_start` and `get_state` reads the count from a third
+    goroutine (TS is single-threaded). `queueMu` guards the mirrors; the queue-time
+    snapshot is atomic with the append, so a `queue_update` can no longer race the
+    drain. S7's queue_update content asserts are deterministic because of this.
+11. **F-N** — RPC commands ran on a goroutine PER LINE (`go srv.handleLine(line)`),
+    which is NOT the TS `void handleInputLine(line)` semantics: a JS async fn's
+    SYNCHRONOUS prefix still executes in arrival order on the single thread, so
+    back-to-back steer/follow_up commands queue FIFO in TS — Go's goroutines reordered
+    them (observed live under `-count=3`: the post-tool drain delivered steer #2 before
+    steer #1 — req2 carried the wrong steer, deterministically 3/3 while standalone
+    runs won the scheduling lottery). Fix: ONE dispatcher goroutine runs every stdin
+    line INLINE in arrival order; only the genuinely long-running commands (compact
+    summarize, bash, dialog-bound switch/fork/clone/new_session, and the aborts —
+    preemption is their point; prompt already spawns internally) hop to their own
+    goroutine. Plus the SDK half: `PendingMessageQueue` Enqueue (dispatcher) raced
+    Drain (loop goroutine) — the queue now carries its own mutex.
+
+**Tests**: the four e2e scenarios above; unit tests for queue Len/Clear/Drain +
+Agent accessors (F-B/F-D), `compactionResultFromBridge` (F-C), the Emit capture contract
+(F-C), and the F-J constructor. Build+vet+full
+suite+`-count=3` green. Flake hardening under load: the abort scenarios' slow-turn
+responses went 1.2s/1.5s → 4s so the abort always lands mid-flight (if the response
+completes first, the post-turn poll drains the steer and pending-count asserts flake),
+and the S7 fixture tool gained a `sleepMs` busy-wait param — a millisecond tool could
+finish before the steer commands arrived, legitimately leaving req2 steer-less
+(observed once under `-count=3`).
+
+**Mutations 10/10 killed**: F-A wire key re-typo'd (the pin's failure dump even shows
+the historical `ComapctionError` key live); F-B `PendingMessageCount` hardwired 0; F-C
+Emit capture removed AND `compactionResultFromBridge` nil'd (two mutants); F-D `Clear`
+body emptied; F-E strings lower-cased; F-H pointer cases dropped; F-J `MkdirAll`
+removed; F-K skip-flag restored to `true`; F-L inner agent_end re-added. Two mutants
+were NOT deterministically killable, documented instead: F-N's dispatcher revert
+(goroutine start is usually FIFO in practice — the recorded evidence is the pre-fix
+baseline's 3/3 inversion failure; the fix is provable by construction: one dispatcher
+goroutine = arrival order = TS sync-prefix semantics; the Enqueue-mutex-less companion
+mutant also passed `-count=3`) and F-M's session `queueMu` (memory-model only —
+invisible without `-race`, broken machine-wide). A harness gotcha F-L's mutation
+exposed: `p.lines` is only drained by wait functions, so a countEvents-only poll
+window can miss events still sitting in the channel buffer — settle windows must
+`waitEventN` (drain) and THEN count. The harness gained receive timestamps (`_t` per
+recorded line, shown by `dumpTrace` as `@hh:mm:ss.mmm..`), which cracked this
+diagnosis; also from F-L's mutation hunt: the abort flows through the provider's
+aborted-stop message (`handleOpenAICompletionsError` sets StopReason=aborted), so the
+double-emission mutant belongs in the loop's stop-reason path, not the stream-error
+path.
+
+**Residuals**: streaming delta events still serialize as `{"EventType":"unknown"}`
+(documented E1 divergence); PascalCase wire keys vs TS lowercase (accepted since E1);
+`persistEntry` still swallows write errors silently (F-J notes it — a persist-failure
+notice is future work); the stream-error path emits turn_end+agent_end but NOT the
+failure assistant message's message_start/message_end (TS emits all four via
+handleRunFailure); `EnvSessionDir` is declared but never consulted by the runtime (F-J's
+else-branch is reachable via the SDK API, not the CLI); queue_update drain-side
+snapshots naturally show post-removal state (cosmetic).
+
+**This closes E2: session persistence, compaction, steering/follow-up queues, and the
+RPC edge commands are verified live; the eleven findings they exposed are fixed.**
+
+---
+
 ## Working agreements (unchanged from the audit)
 
 One story per turn, triggered by the user; EnterPlanMode approval before code; read the TS

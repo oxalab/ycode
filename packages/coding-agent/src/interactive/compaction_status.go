@@ -51,8 +51,8 @@ func (o *Orchestrator) handleCompactionEnd(event core.AgentSessionEvent) {
 		} else {
 			o.engine.Mutate(func() { o.addNotice(o.th.Fg("dim", "Auto-compaction cancelled")) })
 		}
-	case event.ComapctionError != "":
-		msg := event.ComapctionError
+	case event.CompactionError != "":
+		msg := event.CompactionError
 		o.engine.Mutate(func() { o.addNotice(o.th.Fg("error", msg)) })
 	case event.CompactionResult != nil:
 		comp := NewCompactionSummary(event.CompactionResult, o.th, o.mdTheme())

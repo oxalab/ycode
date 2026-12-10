@@ -34,6 +34,10 @@ type AgentSession struct {
 	eventQueueOnce   sync.Once
 
 	// Queue state
+	// queueMu guards the two mirrors: the RPC handler goroutine queues,
+	// the agentEventQueue consumer reconciles them on message_start, and
+	// RPC get_state reads the count — TS does all of this on one thread.
+	queueMu                 sync.Mutex
 	steeringMessages        []string
 	followUpMessages        []string
 	pendingNextTurnMessages []any // CustomMessage
@@ -195,15 +199,47 @@ func (s *AgentSession) emit(event AgentSessionEvent) {
 }
 
 func (s *AgentSession) emitQueueUpdate() {
-	steering := make([]string, len(s.steeringMessages))
-	copy(steering, s.steeringMessages)
-	followUp := make([]string, len(s.followUpMessages))
-	copy(followUp, s.followUpMessages)
+	steering, followUp := s.queueSnapshot()
 	s.emit(AgentSessionEvent{
 		EventType: "queue_update",
 		Steering:  steering,
 		FollowUp:  followUp,
 	})
+}
+
+// emitQueueUpdateSlices emits queue_update with caller-supplied snapshots
+// (taken atomically with a queue mutation, see queueSteer).
+func (s *AgentSession) emitQueueUpdateSlices(steering, followUp []string) {
+	s.emit(AgentSessionEvent{
+		EventType: "queue_update",
+		Steering:  steering,
+		FollowUp:  followUp,
+	})
+}
+
+// queueSnapshot copies both queue mirrors under queueMu.
+func (s *AgentSession) queueSnapshot() ([]string, []string) {
+	s.queueMu.Lock()
+	defer s.queueMu.Unlock()
+	return s.queueSnapshotLocked()
+}
+
+// queueSnapshotLocked is queueSnapshot for callers already holding queueMu.
+func (s *AgentSession) queueSnapshotLocked() ([]string, []string) {
+	steering := make([]string, len(s.steeringMessages))
+	copy(steering, s.steeringMessages)
+	followUp := make([]string, len(s.followUpMessages))
+	copy(followUp, s.followUpMessages)
+	return steering, followUp
+}
+
+// PendingMessageCount reports the queued steering + follow-up message total
+// (TS agent-session.ts:1366 `get pendingMessageCount()` — the session-level
+// mirrors, not the agent-core queues).
+func (s *AgentSession) PendingMessageCount() int {
+	s.queueMu.Lock()
+	defer s.queueMu.Unlock()
+	return len(s.steeringMessages) + len(s.followUpMessages)
 }
 
 // ============================================================================
@@ -603,6 +639,8 @@ func (s *AgentSession) CreateReplacedSessionContext() *extensions.ReplacedSessio
 // ============================================================================
 
 func (s *AgentSession) removeFromSteering(text string) bool {
+	s.queueMu.Lock()
+	defer s.queueMu.Unlock()
 	for i, msg := range s.steeringMessages {
 		if msg == text {
 			s.steeringMessages = append(s.steeringMessages[:i], s.steeringMessages[i+1:]...)
@@ -613,6 +651,8 @@ func (s *AgentSession) removeFromSteering(text string) bool {
 }
 
 func (s *AgentSession) removeFromFollowUp(text string) bool {
+	s.queueMu.Lock()
+	defer s.queueMu.Unlock()
 	for i, msg := range s.followUpMessages {
 		if msg == text {
 			s.followUpMessages = append(s.followUpMessages[:i], s.followUpMessages[i+1:]...)

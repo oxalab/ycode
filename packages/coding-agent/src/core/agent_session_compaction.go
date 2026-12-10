@@ -62,7 +62,7 @@ func (s *AgentSession) Compact(customInstructions string) (*compaction.Compactio
 			EventType:        "compaction_end",
 			CompactionReason: CompactionManual,
 			CompactionAborted: aborted,
-			ComapctionError:  conditionalStr(!aborted, fmt.Sprintf("Compaction failed: %s", err.Error())),
+			CompactionError:  conditionalStr(!aborted, fmt.Sprintf("Compaction failed: %s", err.Error())),
 		})
 		return nil, err
 	}
@@ -144,7 +144,7 @@ func (s *AgentSession) checkCompaction(assistantMessage llm.AssistantMessage, sk
 			s.emit(AgentSessionEvent{
 				EventType:        "compaction_end",
 				CompactionReason: CompactionOverflow,
-				ComapctionError:  "Context overflow recovery failed after one compact-and-retry attempt. Try reducing context or switching to a larger-context model.",
+				CompactionError:  "Context overflow recovery failed after one compact-and-retry attempt. Try reducing context or switching to a larger-context model.",
 			})
 			return
 		}
@@ -239,7 +239,7 @@ func (s *AgentSession) runAutoCompaction(reason CompactionReason, willRetry bool
 		s.emit(AgentSessionEvent{
 			EventType:        "compaction_end",
 			CompactionReason: reason,
-			ComapctionError:  errorMsg,
+			CompactionError:  errorMsg,
 		})
 		return
 	}
@@ -288,6 +288,50 @@ func (s *AgentSession) runCompaction(ctx context.Context, reason CompactionReaso
 	return s.runCompactionCore(ctx, reason, model, authResult.ApiKey, authResult.Headers, settings, customInstructions)
 }
 
+// compactionResultFromBridge converts a JS-bridged session_before_compact
+// result (a plain map from jsValueToGo) into a CompactionResult. TS contract
+// (extensions/types.ts SessionBeforeCompactResult): {summary, firstKeptEntryId,
+// tokensBefore, details?}. A summary-less payload is not an override (nil).
+func compactionResultFromBridge(v any) *compaction.CompactionResult {
+	m, ok := v.(map[string]any)
+	if !ok {
+		return nil
+	}
+	summary, _ := m["summary"].(string)
+	if summary == "" {
+		return nil
+	}
+	res := &compaction.CompactionResult{Summary: summary}
+	if id, _ := m["firstKeptEntryId"].(string); id != "" {
+		// The consumer reads FirstKeptEntry.ID; the ID itself must reference a
+		// real branch entry, which BuildSessionContext resolves by lookup.
+		res.FirstKeptEntry = &compaction.SessionEntry{ID: id}
+	}
+	if tb, ok := m["tokensBefore"].(float64); ok {
+		res.TokensBefore = int(tb)
+	}
+	if details, ok := m["details"].(map[string]any); ok {
+		cd := &compaction.CompactionDetails{}
+		if rf, ok := details["readFiles"].([]any); ok {
+			for _, f := range rf {
+				if s, ok := f.(string); ok {
+					cd.ReadFiles = append(cd.ReadFiles, s)
+				}
+			}
+		}
+		if mf, ok := details["modifiedFiles"].([]any); ok {
+			for _, f := range mf {
+				if s, ok := f.(string); ok {
+					cd.ModifiedFiles = append(cd.ModifiedFiles, s)
+				}
+			}
+		}
+		res.ReadFiles = cd.ReadFiles
+		res.ModifiedFiles = cd.ModifiedFiles
+	}
+	return res
+}
+
 // runCompactionCore executes the compaction: prepare → extension hook → compact → persist → notify.
 func (s *AgentSession) runCompactionCore(
 	ctx context.Context,
@@ -305,11 +349,12 @@ func (s *AgentSession) runCompactionCore(
 
 	preparation := compaction.PrepareCompaction(pathEntries, sessionMessages, settings, deps)
 	if preparation == nil {
-		// Check why we can't compact
+		// Check why we can't compact (TS-exact strings — agent-session.ts throws
+		// "Already compacted" / "Nothing to compact (session too small)").
 		if len(pathEntries) > 0 && pathEntries[len(pathEntries)-1].Type == compaction.EntryTypeCompaction {
-			return nil, fmt.Errorf("already compacted")
+			return nil, fmt.Errorf("Already compacted")
 		}
-		return nil, fmt.Errorf("nothing to compact (session too small)")
+		return nil, fmt.Errorf("Nothing to compact (session too small)")
 	}
 
 	// Extension hook: session_before_compact
@@ -330,6 +375,11 @@ func (s *AgentSession) runCompactionCore(
 				}
 				if comp, ok := m["compaction"].(*compaction.CompactionResult); ok && comp != nil {
 					extensionCompaction = comp
+					fromExtension = true
+				} else if extensionCompaction = compactionResultFromBridge(m["compaction"]); extensionCompaction != nil {
+					// JS-bridged handlers return the result as a plain map
+					// (jsValueToGo) — accept the TS SessionBeforeCompactResult
+					// shape {compaction:{summary, firstKeptEntryId, tokensBefore, details?}}.
 					fromExtension = true
 				}
 			}

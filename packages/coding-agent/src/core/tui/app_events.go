@@ -50,7 +50,7 @@ func startEventBridge(session *core.AgentSession) func() {
 				eventType:         event.EventType,
 				compactionReason:  string(event.CompactionReason),
 				compactionAborted: event.CompactionAborted,
-				compactionError:   event.ComapctionError,
+				compactionError:   event.CompactionError,
 				retryAttempt:      event.RetryAttempt,
 				retryMaxAttempt:   event.RetryMaxAttempt,
 				retryDelayMs:      event.RetryDelayMs,

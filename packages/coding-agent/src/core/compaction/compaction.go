@@ -23,10 +23,17 @@ EstimateTokens: Estimates token count for a message using chars/4 heuristic.
 func EstimateTokens(message llm.Message) int {
 	var chars int
 
+	// Block switches accept BOTH value and pointer blocks: the openai-completions
+	// provider stores *TextContent / *ThinkingContent / *ToolCall in the streamed
+	// assistant message (it mutates them in place across deltas), so a value-only
+	// switch silently counted every assistant block as zero tokens.
 	switch m := message.(type) {
 	case llm.UserMessage:
 		for _, block := range m.Content {
-			if tc, ok := block.(llm.TextContent); ok {
+			switch tc := block.(type) {
+			case llm.TextContent:
+				chars += len(tc.Text)
+			case *llm.TextContent:
 				chars += len(tc.Text)
 			}
 		}
@@ -35,9 +42,16 @@ func EstimateTokens(message llm.Message) int {
 			switch b := block.(type) {
 			case llm.TextContent:
 				chars += len(b.Text)
+			case *llm.TextContent:
+				chars += len(b.Text)
 			case llm.ThinkingContent:
 				chars += len(b.Thinking)
+			case *llm.ThinkingContent:
+				chars += len(b.Thinking)
 			case llm.ToolCall:
+				argJSON, _ := json.Marshal(b.Arguments)
+				chars += len(b.Name) + len(argJSON)
+			case *llm.ToolCall:
 				argJSON, _ := json.Marshal(b.Arguments)
 				chars += len(b.Name) + len(argJSON)
 			}
@@ -47,7 +61,11 @@ func EstimateTokens(message llm.Message) int {
 			switch b := block.(type) {
 			case llm.TextContent:
 				chars += len(b.Text)
+			case *llm.TextContent:
+				chars += len(b.Text)
 			case llm.ImageContent:
+				chars += 4800 // ~1200 tokens per image
+			case *llm.ImageContent:
 				chars += 4800 // ~1200 tokens per image
 			}
 		}
@@ -482,7 +500,11 @@ func messagesToAny(messages []llm.Message) []any {
 func extractTextFromContent(blocks []llm.ContentBlock) string {
 	var texts []string
 	for _, block := range blocks {
-		if tc, ok := block.(llm.TextContent); ok {
+		// Pointer twin: streamed assistant blocks arrive as *TextContent.
+		switch tc := block.(type) {
+		case llm.TextContent:
+			texts = append(texts, tc.Text)
+		case *llm.TextContent:
 			texts = append(texts, tc.Text)
 		}
 	}

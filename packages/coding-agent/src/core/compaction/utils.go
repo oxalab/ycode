@@ -31,8 +31,14 @@ func ExtractFileOpsFromMessage(msg llm.Message, fileOps *FileOperations) {
 		return
 	}
 	for _, block := range assistant.Content {
-		tc, ok := block.(llm.ToolCall)
-		if !ok {
+		// Pointer twin: streamed assistant blocks arrive as *ToolCall.
+		var tc llm.ToolCall
+		switch b := block.(type) {
+		case llm.ToolCall:
+			tc = b
+		case *llm.ToolCall:
+			tc = *b
+		default:
 			continue
 		}
 		pathVal, ok := tc.Arguments["path"]
@@ -119,7 +125,12 @@ func SerializeConversation(messages []llm.Message) string {
 		case llm.UserMessage:
 			var texts []string
 			for _, block := range m.Content {
-				if tc, ok := block.(llm.TextContent); ok {
+				// Pointer twins: blocks streamed by the providers arrive as
+				// pointers (openai-completions.go mutates them across deltas).
+				switch tc := block.(type) {
+				case llm.TextContent:
+					texts = append(texts, tc.Text)
+				case *llm.TextContent:
 					texts = append(texts, tc.Text)
 				}
 			}
@@ -136,9 +147,21 @@ func SerializeConversation(messages []llm.Message) string {
 				switch b := block.(type) {
 				case llm.TextContent:
 					textParts = append(textParts, b.Text)
+				case *llm.TextContent:
+					textParts = append(textParts, b.Text)
 				case llm.ThinkingContent:
 					thinkingParts = append(thinkingParts, b.Thinking)
+				case *llm.ThinkingContent:
+					thinkingParts = append(thinkingParts, b.Thinking)
 				case llm.ToolCall:
+					var argParts []string
+					for k, _ := range b.Arguments {
+						jsonVal, _ := json.Marshal(b.Arguments[k])
+						argParts = append(argParts, fmt.Sprintf("%s=%s", k, string(jsonVal)))
+					}
+					sort.Strings(argParts)
+					toolCalls = append(toolCalls, fmt.Sprintf("%s(%s)", b.Name, strings.Join(argParts, ", ")))
+				case *llm.ToolCall:
 					var argParts []string
 					for k, _ := range b.Arguments {
 						jsonVal, _ := json.Marshal(b.Arguments[k])
@@ -161,7 +184,10 @@ func SerializeConversation(messages []llm.Message) string {
 		case llm.ToolResultMessage[any]:
 			var texts []string
 			for _, block := range m.Content {
-				if tc, ok := block.(llm.TextContent); ok {
+				switch tc := block.(type) {
+				case llm.TextContent:
+					texts = append(texts, tc.Text)
+				case *llm.TextContent:
 					texts = append(texts, tc.Text)
 				}
 			}
