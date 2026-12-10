@@ -44,6 +44,7 @@ var BuiltinSlashCommands = []BuiltinSlashCommand{
 	{Name: "resume", Description: "Resume a different session"},
 	{Name: "reload", Description: "Reload keybindings, extensions, skills, prompts, and themes"},
 	{Name: "quit", Description: "Quit " + AppName},
+	{Name: "exit", Description: "Quit " + AppName + " (alias of /quit)"},
 }
 
 

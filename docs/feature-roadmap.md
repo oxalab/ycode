@@ -617,6 +617,24 @@ legacy Bubble-Tea path (`YCODE_TUI=bt`) still doesn't apply clearOnShrink.
 
 ---
 
+## S2 — `/exit` missing from the slash-command list — ✅ RESOLVED (2026-12-10)
+
+**Ground truth going in**: the live pi-tui handler already treats `/quit`, `/exit` and `/q`
+as quit (interactive/slash.go). But `core.BuiltinSlashCommands`, which feeds autocomplete
+and `/help` in both TUIs, listed only `quit`, so `/exit` was never suggested. The legacy
+Bubble-Tea handler (core/tui/app_commands.go) matched only `/quit`. TS lists only `quit`,
+so `/exit` is a Go-side addition, like `/context` and `/debug`.
+
+**Fix**: added `{Name: "exit", Description: "Quit <app> (alias of /quit)"}` after `quit`.
+The BT handler now matches `case "/quit", "/exit"`, so BT doesn't autocomplete a command
+and then report it as unknown. `/q` stays a hidden shortcut and isn't listed.
+
+**Tests**: `TestBuiltinSlashCommandsListExit` and `TestHandleSlashCommandExitQuits` (BT,
+both aliases return `tea.QuitMsg`). **Mutation-verified** (`-count=3`, both killed): M1
+removes the list entry; M2 reverts the BT case to `/quit` only.
+
+---
+
 ## Working agreements (unchanged from the audit)
 
 One story per turn, triggered by the user; EnterPlanMode approval before code; read the TS

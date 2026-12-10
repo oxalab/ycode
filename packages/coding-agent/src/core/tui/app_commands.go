@@ -46,7 +46,7 @@ type commandResultMsg struct {
 func (a App) handleSlashCommand(text string) (tea.Model, tea.Cmd, bool) {
 	name, rest := parseSlashCommand(text)
 	switch name {
-	case "/quit":
+	case "/quit", "/exit":
 		return a, tea.Quit, true
 
 	// --- Overlays (synchronous: open and hand input to the selector) ---
