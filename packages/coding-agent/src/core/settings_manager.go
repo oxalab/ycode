@@ -473,6 +473,16 @@ func (sm *SettingsManager) GetShellPath() string {
 	return ""
 }
 
+// GetDefaultPreset returns the defaultPreset setting ("" = unset → forge).
+func (sm *SettingsManager) GetDefaultPreset() string {
+	sm.mu.Lock()
+	defer sm.mu.Unlock()
+	if sm.settings.DefaultPreset != nil {
+		return *sm.settings.DefaultPreset
+	}
+	return ""
+}
+
 func (sm *SettingsManager) GetQuietStartup() bool {
 	sm.mu.Lock()
 	defer sm.mu.Unlock()

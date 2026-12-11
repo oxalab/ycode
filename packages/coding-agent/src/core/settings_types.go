@@ -74,6 +74,7 @@ type Settings struct {
 	DefaultProvider 		*string 		`json:"defaultProvider,omitempty"`
 	DefaultModel 			*string 		`json:"defaultModel,omitempty"`
 	DefaultThinkingLevel 	*string 		`json:"defaultThinkingLevel,omitempty"`
+	DefaultPreset 			*string 		`json:"defaultPreset,omitempty"`
 	Transport 				*llm.Transport 	`json:"transport,omitempty"`
 	SteeringMode 			*string 		`json:"steeringMode,omitempty"`
 	FollowUpMode 			*string 		`json:"followUpMode,omitempty"`

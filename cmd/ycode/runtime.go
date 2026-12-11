@@ -177,27 +177,46 @@ func createRuntimeFactory(
 	authStorage *core.AuthStorage,
 ) core.CreateAgentSessionRuntimeFactory {
 	return func(opts core.CreateAgentSessionRuntimeFactoryOptions) (*core.CreateAgentSessionRuntimeResult, error) {
+		// The preset shapes the resource loader, so settings are built up front
+		// (same construction CreateAgentSessionServices would do) and shared.
+		agentDir := opts.AgentDir
+		if agentDir == "" {
+			agentDir = core.GetAgentDir()
+		}
+		settingsManager := core.NewSettingsManagerFromDirs(opts.Cwd, agentDir)
+		preset, presetWarnings := resolveSessionPreset(opts.SessionManager,
+			parsed.Preset, settingsManager.GetDefaultPreset(), agentDir, opts.Cwd)
+
+		loaderOpts := &core.DefaultResourceLoaderOptions{
+			AdditionalExtensionPaths: resolvedExtensionPaths,
+			AdditionalSkillPaths:     resolvedSkillPaths,
+			AdditionalPromptPaths:    resolvedPromptTemplatePaths,
+			AdditionalThemePaths:     resolvedThemePaths,
+			NoExtensions:             parsed.NoExtensions,
+			NoSkills:                 parsed.NoSkills,
+			NoPromptTemplates:        parsed.NoPromptTemplates,
+			NoThemes:                 parsed.NoThemes,
+			NoContextFiles:           parsed.NoContextFiles,
+			SystemPrompt:             parsed.SystemPrompt,
+			AppendSystemPrompt:       parsed.AppendSystemPrompt,
+		}
+		applyPresetToLoader(preset, parsed, loaderOpts)
+
 		services, err := core.CreateAgentSessionServices(core.CreateAgentSessionServicesOptions{
-			Cwd:                 opts.Cwd,
-			AgentDir:            opts.AgentDir,
-			AuthStorage:         authStorage,
-			ExtensionFlagValues: parsed.UnknownFlags,
-			ResourceLoaderOptions: &core.DefaultResourceLoaderOptions{
-				AdditionalExtensionPaths: resolvedExtensionPaths,
-				AdditionalSkillPaths:     resolvedSkillPaths,
-				AdditionalPromptPaths:    resolvedPromptTemplatePaths,
-				AdditionalThemePaths:     resolvedThemePaths,
-				NoExtensions:             parsed.NoExtensions,
-				NoSkills:                 parsed.NoSkills,
-				NoPromptTemplates:        parsed.NoPromptTemplates,
-				NoThemes:                 parsed.NoThemes,
-				NoContextFiles:           parsed.NoContextFiles,
-				SystemPrompt:             parsed.SystemPrompt,
-				AppendSystemPrompt:       parsed.AppendSystemPrompt,
-			},
+			Cwd:                   opts.Cwd,
+			AgentDir:              opts.AgentDir,
+			AuthStorage:           authStorage,
+			SettingsManager:       settingsManager,
+			ExtensionFlagValues:   parsed.UnknownFlags,
+			ResourceLoaderOptions: loaderOpts,
 		})
 		if err != nil {
 			return nil, err
+		}
+		for _, w := range presetWarnings {
+			services.Diagnostics = append(services.Diagnostics, core.AgentSessionRuntimeDiagnostic{
+				Type: core.DiagnosticWarning, Message: w,
+			})
 		}
 
 		// Collect diagnostics: services + settings + per-extension load errors.
@@ -231,6 +250,9 @@ func createRuntimeFactory(
 		sessOpts := buildSessionOptions(parsed, scopedModels, hasExistingSession,
 			services.ModelRegistry, services.SettingsManager)
 		diagnostics = append(diagnostics, sessOpts.Diagnostics...)
+		if tools := presetTools(preset, parsed); tools != nil {
+			sessOpts.Tools = tools
+		}
 
 		// --api-key: inject into the shared auth storage once a model is known.
 		if parsed.APIKey != "" {

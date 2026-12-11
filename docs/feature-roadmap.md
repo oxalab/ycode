@@ -635,6 +635,84 @@ removes the list entry; M2 reverts the BT case to `/quit` only.
 
 ---
 
+## P1 — Agent presets: framework + `forge` + `bare` + custom presets — ✅ RESOLVED (2026-12-11)
+
+Story 1 of 5 (next: `/presets` manager, `workshop`, `pipeline`, MCP client). A preset is a
+named bundle of tools, skills, extensions and a prompt tweak. It is chosen when a session
+starts and pinned in that session. pi has no built-in equivalent; the closest thing is its
+`examples/extensions/preset.ts`, whose file locations and project-wins rule we copy.
+
+**Behaviour**:
+- **Selection:** `--preset <id>`, then the `defaultPreset` setting, then `forge`. An
+  unknown id gives a warning and falls back to `forge`.
+- **Pinning:** a full flattened copy goes into the session header (`"preset": {...}`).
+  Resume, fork, branch and `ForkSession` keep it, even if the definition is edited or
+  deleted later. There is no switching inside a session.
+- **Inheritance:** a fresh session whose header names a `parentSession` takes the parent's
+  copy. Legacy and imported sessions with no copy are resolved fresh and then stamped.
+- **CLI flags win:** `--tools`, `--no-tools`, `--no-builtin-tools` and `--system-prompt`
+  replace the matching part of the preset. Explicit `-e` / `--skill` paths are never
+  filtered out.
+- **Footer:** line 1 shows `• preset: <id>`.
+
+**Built-ins**:
+- `forge`: all fields nil, so it is identical to having no preset.
+- `bare`: tools `[bash, read]`, no skills or extensions, and a one-line `replace` prompt.
+  It keeps AGENTS.md.
+
+**Custom presets** live in `~/.ycode/agent/presets.json` and `<cwd>/.ycode/presets.json`.
+The project file wins. Problems in either file become warnings, never errors.
+```json
+{ "logo": { "description": "Logo design", "base": "bare",
+            "tools": ["read","write","bash"], "skills": ["brand-kit"], "extensions": [],
+            "mcp": [], "prompt": { "mode": "append", "text": "You are a logo designer…" } } }
+```
+Field rules:
+- `base` is `forge` or `bare` (default `forge`).
+- An omitted field inherits from `base`. `[]` means none. A list is an allowlist.
+- Extensions match by file name, or by the parent dir for `index.*`.
+- `mcp` is stored but ignored until story 5.
+- Built-in ids can't be redefined.
+
+**Code**:
+- `core/presets.go`: the types, loader, resolver and skill/extension filters.
+- `SessionHeader.Preset` with `GetPreset`/`SetPreset`. `SetPreset` rewrites the file if the
+  header has already been flushed. Also adds `ReadSessionHeader`.
+- `cmd/ycode/presets.go`: resolution and application inside `createRuntimeFactory`. The
+  factory now builds the SettingsManager up front and passes it to the services.
+- `--preset` flag, `defaultPreset` setting, and the footer segment.
+
+**Deviation from the plan**: the loader runs `SkillsOverride`/`ExtensionsOverride` before
+it attaches `SourceInfo`. So the "keep CLI-loaded items" rule matches paths under the
+CLI-provided paths instead of checking `Source == "cli"`. Inline (`<inline:N>`) extensions
+are always kept. The prompt is applied through `SystemPromptOverride` /
+`AppendSystemPromptOverride`. That way the text is never stat'ed as a path, and a
+discovered APPEND_SYSTEM.md still applies.
+
+**Tests**:
+- `core/presets_test.go`: merging, inheritance, warnings, selection, filters, header pin
+  round-trip, branch/fork copy, and the setting.
+- `cmd/ycode/presets_test.go`: the real factory runs bare, forge, `--tools` beating the
+  preset, `defaultPreset`, resume with the preset deleted, parent inheritance, loader
+  mapping, and tool mapping.
+- Plus the footer badge and `--preset` parsing.
+
+**Mutation-verified** (all 7 killed):
+- M1: the project file no longer wins.
+- M2: `[]` is treated as omitted.
+- M3: the pinned copy is ignored.
+- M4: the preset's tools beat `--tools`.
+- M5: the CLI-path bypass is dropped.
+- M6: a branch drops the preset.
+- M7: the footer segment is removed.
+
+**Residuals**:
+- No preset picker on `/new` yet; it re-resolves flag → setting → forge (story 2).
+- The legacy BT TUI footer doesn't show the preset.
+- Resuming a legacy session rewrites its file once to stamp the preset.
+
+---
+
 ## Working agreements (unchanged from the audit)
 
 One story per turn, triggered by the user; EnterPlanMode approval before code; read the TS
