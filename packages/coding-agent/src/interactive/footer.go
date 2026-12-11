@@ -110,6 +110,10 @@ func (f *Footer) Render(width int) []string {
 	if name := f.session.SessionManager.GetSessionName(); name != "" {
 		pwd = pwd + " • " + name
 	}
+	// ycode addition (no TS analogue): the session's pinned agent preset.
+	if p := f.session.SessionManager.GetPreset(); p != nil && p.ID != "" {
+		pwd = pwd + " • preset: " + p.ID
+	}
 
 	// statsParts (footer.ts:112-139).
 	var parts []string

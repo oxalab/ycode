@@ -66,6 +66,7 @@ type Args struct {
 	SessionDir         string
 	Models             []string
 	Tools              []string
+	Preset             string
 	NoTools            bool
 	NoBuiltinTools     bool
 	Extensions         []string
@@ -202,6 +203,10 @@ func ParseArgs(args []string) Args {
 
 		case (arg == "--tools" || arg == "-t") && hasNext:
 			result.Tools = splitCSVFiltered(next)
+			i++
+
+		case arg == "--preset" && hasNext:
+			result.Preset = next
 			i++
 
 		case arg == "--thinking" && hasNext:
@@ -475,6 +480,8 @@ Options:
   --no-builtin-tools, -nbt       Disable built-in tools by default but keep extension/custom tools enabled
   --tools, -t <tools>            Comma-separated allowlist of tool names to enable
                                  Applies to built-in, extension, and custom tools
+  --preset <id>                  Agent preset for new sessions: forge (default), bare, or a custom id
+                                 from presets.json; pinned in the session (resume/fork keep it)
   --thinking <level>             Set thinking level: off, minimal, low, medium, high, xhigh
   --extension, -e <path>         Load an extension file (can be used multiple times)
   --no-extensions, -ne           Disable extension discovery (explicit -e paths still work)

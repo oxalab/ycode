@@ -29,6 +29,9 @@ type SessionHeader struct {
 	Timestamp     string `json:"timestamp"`
 	Cwd           string `json:"cwd"`
 	ParentSession string `json:"parentSession,omitempty"`
+	// Preset is the full pinned copy of the agent preset chosen when the
+	// session started (see presets.go). nil on legacy sessions.
+	Preset *Preset `json:"preset,omitempty"`
 }
 
 // NewSessionOptions for creating a new session.
@@ -738,6 +741,7 @@ func ForkSession(sourcePath, targetCwd, sessionDir string) (*SessionManager, err
 	newHeader := SessionHeader{
 		Type: "session", Version: CurrentSessionVersion,
 		ID: newID, Timestamp: timestamp, Cwd: targetCwd, ParentSession: sourcePath,
+		Preset: sourceHeader.Preset,
 	}
 	headerJSON, _ := json.Marshal(newHeader)
 	if err := os.WriteFile(newFile, []byte(string(headerJSON)+"\n"), 0o644); err != nil {
@@ -963,6 +967,54 @@ func (sm *SessionManager) GetChildren(parentID string) []*compaction.SessionEntr
 
 func (sm *SessionManager) GetHeader() *SessionHeader {
 	for _, raw := range sm.fileEntries {
+		var header SessionHeader
+		if json.Unmarshal(raw, &header) == nil && header.Type == "session" {
+			return &header
+		}
+	}
+	return nil
+}
+
+// GetPreset returns the preset pinned in the session header, or nil.
+func (sm *SessionManager) GetPreset() *Preset {
+	if h := sm.GetHeader(); h != nil {
+		return h.Preset
+	}
+	return nil
+}
+
+// SetPreset pins p in the session header. If the header is already on disk the
+// file is rewritten; otherwise it is flushed with the first assistant message.
+func (sm *SessionManager) SetPreset(p *Preset) {
+	for i, raw := range sm.fileEntries {
+		var header SessionHeader
+		if json.Unmarshal(raw, &header) != nil || header.Type != "session" {
+			continue
+		}
+		var cp *Preset
+		if p != nil {
+			c := clonePreset(*p)
+			cp = &c
+		}
+		header.Preset = cp
+		data, err := json.Marshal(header)
+		if err != nil {
+			return
+		}
+		sm.fileEntries[i] = data
+		if sm.flushed {
+			sm.rewriteFile()
+		}
+		return
+	}
+}
+
+// ReadSessionHeader reads the header line of a session file, or nil.
+func ReadSessionHeader(path string) *SessionHeader {
+	if path == "" {
+		return nil
+	}
+	for _, raw := range LoadEntriesFromFile(path) {
 		var header SessionHeader
 		if json.Unmarshal(raw, &header) == nil && header.Type == "session" {
 			return &header
@@ -1311,6 +1363,7 @@ func (sm *SessionManager) CreateBranchedSession(leafID string) string {
 	header := SessionHeader{
 		Type: "session", Version: CurrentSessionVersion,
 		ID: newID, Timestamp: timestamp, Cwd: sm.cwd, ParentSession: parentSession,
+		Preset: sm.GetPreset(),
 	}
 
 	// Collect labels for path entries
