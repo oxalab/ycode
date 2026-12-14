@@ -84,6 +84,12 @@ func (o *Orchestrator) routeCommand(text string) bool {
 	case "/name":
 		o.cmdName(rest)
 		return true
+	case "/preset":
+		o.cmdPreset(rest)
+		return true
+	case "/presets":
+		o.showPresetsManager()
+		return true
 	case "/copy":
 		o.cmdCopy()
 		return true
@@ -140,7 +146,7 @@ func (o *Orchestrator) cmdCompact(instructions string) {
 // cmdNew starts a fresh session and re-binds the event bridges + transcript.
 func (o *Orchestrator) cmdNew() {
 	go func() {
-		result, err := o.runtime.NewSession(nil)
+		result, err := o.runtime.NewSession(o.newSessionOptions())
 		if err != nil || result == nil || result.Cancelled {
 			return
 		}

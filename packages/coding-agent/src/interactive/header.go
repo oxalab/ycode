@@ -109,6 +109,7 @@ func (o *Orchestrator) buildHeader() *tui.Container {
 		keyHint(o.th, "app.thinking.cycle", "to cycle thinking level"),
 		rawKeyHint(o.th, keyText("app.model.cycleForward")+"/"+keyText("app.model.cycleBackward"), "to cycle models"),
 		keyHint(o.th, "app.model.select", "to select model"),
+		keyHint(o.th, "app.preset.cycle", "to cycle preset (before first message)"),
 		keyHint(o.th, "app.tools.expand", "to expand tools"),
 		keyHint(o.th, "app.thinking.toggle", "to expand thinking"),
 		keyHint(o.th, "app.editor.external", "for external editor"),

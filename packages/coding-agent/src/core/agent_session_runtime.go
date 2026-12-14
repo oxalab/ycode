@@ -362,10 +362,12 @@ func (r *AgentSessionRuntime) SwitchSession(sessionPath string, opts *SwitchSess
 // Mirrors TS newSession (lines 200-232).
 func (r *AgentSessionRuntime) NewSession(opts *NewSessionRuntimeOptions) (*SessionReplacementResult, error) {
 	var parentSession string
+	var preset *Preset
 	var setup func(sessionManager *SessionManager) error
 	var withSession func(ctx *extensions.ReplacedSessionContext) error
 	if opts != nil {
 		parentSession = opts.ParentSession
+		preset = opts.Preset
 		setup = opts.Setup
 		withSession = opts.WithSession
 	}
@@ -384,6 +386,9 @@ func (r *AgentSessionRuntime) NewSession(opts *NewSessionRuntimeOptions) (*Sessi
 
 	if parentSession != "" {
 		sessionManager.NewSessionEntry(parentSession)
+	}
+	if preset != nil {
+		sessionManager.SetPreset(preset)
 	}
 
 	if err := r.teardownCurrent("new", sessionManager.GetSessionFile()); err != nil {
@@ -651,6 +656,9 @@ type SwitchSessionOptions struct {
 
 type NewSessionRuntimeOptions struct {
 	ParentSession string
+	// Preset, when set, is pinned on the new session before the runtime is
+	// created, so the factory uses it instead of resolving one.
+	Preset        *Preset
 	Setup         func(sessionManager *SessionManager) error
 	WithSession   func(ctx *extensions.ReplacedSessionContext) error
 }
