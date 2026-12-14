@@ -64,6 +64,11 @@ type Orchestrator struct {
 
 	editor *CustomEditor
 
+	// Preset toggle seams (presets.go): replacePresetFn overrides the session
+	// replacement in tests; syncPresetSwitch runs /preset switches inline.
+	replacePresetFn  func(p *core.Preset) error
+	syncPresetSwitch bool
+
 	loginDialog *LoginDialog // active login dialog, if any (cancelled on Stop)
 	retryTimer  *CountdownTimer // active auto-retry countdown, if any (disposed on Stop)
 	retryLoader *components.Loader // animated retry spinner in the status area, if any
@@ -271,6 +276,7 @@ func (o *Orchestrator) setupEditorCallbacks() {
 	o.editor.OnAction("app.model.cycleBackward", o.cycleModelBackward)
 	o.editor.OnAction("app.model.select", o.openModelSelector)
 	o.editor.OnAction("app.thinking.cycle", o.cycleThinking)
+	o.editor.OnAction("app.preset.cycle", o.cyclePreset)
 	o.editor.OnAction("app.thinking.toggle", o.toggleThinking)
 }
 
@@ -414,12 +420,24 @@ func buildAutocompleteProvider(cwd string, session *core.AgentSession, fdPath st
 	// 1. Builtin slash commands.
 	for i := range core.BuiltinSlashCommands {
 		c := core.BuiltinSlashCommands[i]
-		sources = append(sources, tui.CommandSource{
-			Slash: &tui.SlashCommand{
-				Name:        c.Name,
-				Description: c.Description,
-			},
-		})
+		slash := &tui.SlashCommand{
+			Name:        c.Name,
+			Description: c.Description,
+		}
+		if c.Name == "preset" {
+			// ycode: complete preset ids (re-read each time so presets saved
+			// from /presets show up without a rebuild).
+			slash.GetArgumentCompletions = func(prefix string) ([]tui.AutocompleteItem, bool) {
+				var items []tui.AutocompleteItem
+				for _, id := range presetIDCompletions(core.GetAgentDir(), cwd) {
+					if strings.HasPrefix(id, prefix) {
+						items = append(items, tui.AutocompleteItem{Value: id, Label: id})
+					}
+				}
+				return items, len(items) > 0
+			}
+		}
+		sources = append(sources, tui.CommandSource{Slash: slash})
 	}
 
 	if session == nil {

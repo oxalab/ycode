@@ -50,6 +50,7 @@ func installAppKeybindings() *tui.KeybindingsManager {
 		add("app.suspend") // disabled on Windows (reference: [])
 	}
 	add("app.thinking.cycle", "shift+tab")
+	add("app.preset.cycle", "alt+p") // ycode: preset toggle (until first message)
 	add("app.model.cycleForward", "ctrl+p")
 	add("app.model.cycleBackward", "shift+ctrl+p")
 	add("app.model.select", "ctrl+l")

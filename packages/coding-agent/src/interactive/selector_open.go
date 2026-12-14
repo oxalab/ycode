@@ -13,6 +13,7 @@ import (
 	"ycode/packages/tui"
 	"ycode/packages/tui/components"
 	sdk "ycode/packages/agent-sdk/src"
+	core "ycode/packages/coding-agent/src/core"
 	"ycode/packages/coding-agent/src/core/tui/theme"
 	llm "ycode/packages/llm/src"
 	oauth "ycode/packages/llm/src/utils/oauth"
@@ -151,7 +152,17 @@ func (o *Orchestrator) openSettingsSelector() {
 			theme.SetTheme(name)
 			o.refreshTheme()
 		},
-		OnCancel: o.closeSelector,
+		OnDefaultPresetChange: func(id string) {
+			o.settings.SetDefaultPreset(id)
+		},
+		OnOpenPresets: o.showPresetsManager,
+		OnCancel:      o.closeSelector,
+	}
+	all := o.loadPresetCatalog()
+	cfg.DefaultPreset = core.SelectPresetID("", o.settings.GetDefaultPreset())
+	for _, id := range core.SortedPresetIDs(all) {
+		cfg.AvailablePresets = append(cfg.AvailablePresets,
+			components.SelectItem{Value: id, Label: id, Description: all[id].Description})
 	}
 	o.swapInSelector(newSettingsSelector(cfg, cb, o.th))
 }

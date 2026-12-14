@@ -26,6 +26,10 @@ const (
 	DefaultPreset = PresetForge
 	PresetsFile   = "presets.json"
 
+	PresetSourceBuiltin = "builtin"
+	PresetSourceUser    = "user"
+	PresetSourceProject = "project"
+
 	PresetPromptAppend  = "append"
 	PresetPromptReplace = "replace"
 )
@@ -41,7 +45,8 @@ type PresetPrompt struct {
 // pointer slices separate "omitted" (nil: inherit from base / load everything)
 // from "[]" (none).
 type Preset struct {
-	ID          string        `json:"id"`
+	ID          string        `json:"id,omitempty"`
+	Source      string        `json:"-"` // builtin | user | project (not persisted)
 	Description string        `json:"description,omitempty"`
 	Base        string        `json:"base,omitempty"`
 	Tools       *[]string     `json:"tools,omitempty"`
@@ -58,10 +63,12 @@ func BuiltinPresets() map[string]Preset {
 	return map[string]Preset{
 		PresetForge: {
 			ID:          PresetForge,
+			Source:      PresetSourceBuiltin,
 			Description: "Full toolbox (default)",
 		},
 		PresetBare: {
 			ID:          PresetBare,
+			Source:      PresetSourceBuiltin,
 			Description: "Minimal: bash + read, no skills or extensions",
 			Tools:       strs("bash", "read"),
 			Skills:      strs(),
@@ -80,15 +87,17 @@ func BuiltinPresets() map[string]Preset {
 func LoadPresets(agentDir, cwd string) (map[string]Preset, []string) {
 	all := BuiltinPresets()
 	var warnings []string
-	paths := []string{}
+	type scoped struct{ path, scope string }
+	paths := []scoped{}
 	if agentDir != "" {
-		paths = append(paths, filepath.Join(agentDir, PresetsFile))
+		paths = append(paths, scoped{PresetFilePath(PresetSourceUser, agentDir, cwd), PresetSourceUser})
 	}
 	if cwd != "" {
-		paths = append(paths, filepath.Join(cwd, config.ConfigDirName, PresetsFile))
+		paths = append(paths, scoped{PresetFilePath(PresetSourceProject, agentDir, cwd), PresetSourceProject})
 	}
 	builtins := BuiltinPresets()
-	for _, p := range paths {
+	for _, sp := range paths {
+		p := sp.path
 		data, err := os.ReadFile(p)
 		if err != nil {
 			if !os.IsNotExist(err) {
@@ -113,6 +122,7 @@ func LoadPresets(agentDir, cwd string) (map[string]Preset, []string) {
 			}
 			pr := file[id]
 			pr.ID = id
+			pr.Source = sp.scope
 			if pr.Base == "" {
 				pr.Base = PresetForge
 			}
@@ -279,4 +289,125 @@ func PresetExtensionsFilter(allow []string, keepPaths []string) func(*extensions
 		}
 		return &out
 	}
+}
+
+// PresetFilePath is the presets.json for a scope ("user" → <agentDir>,
+// "project" → <cwd>/.ycode).
+func PresetFilePath(scope, agentDir, cwd string) string {
+	if scope == PresetSourceProject {
+		return filepath.Join(cwd, config.ConfigDirName, PresetsFile)
+	}
+	return filepath.Join(agentDir, PresetsFile)
+}
+
+func readPresetFile(path string) (map[string]json.RawMessage, error) {
+	m := map[string]json.RawMessage{}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return m, nil
+		}
+		return nil, err
+	}
+	if len(strings.TrimSpace(string(data))) == 0 {
+		return m, nil
+	}
+	if err := json.Unmarshal(data, &m); err != nil {
+		return nil, fmt.Errorf("invalid JSON in %s: %w", path, err)
+	}
+	return m, nil
+}
+
+func writePresetFile(path string, m map[string]json.RawMessage) error {
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return err
+	}
+	data, err := json.MarshalIndent(m, "", "  ")
+	if err != nil {
+		return err
+	}
+	return os.WriteFile(path, append(data, '\n'), 0o644)
+}
+
+// SavePreset writes p (keyed by p.ID) into the presets file at path, keeping
+// every other entry untouched. Built-in ids are refused.
+func SavePreset(path string, p Preset) error {
+	if p.ID == "" {
+		return fmt.Errorf("preset id is required")
+	}
+	if _, ok := BuiltinPresets()[p.ID]; ok {
+		return fmt.Errorf("%q is a built-in preset and cannot be redefined", p.ID)
+	}
+	m, err := readPresetFile(path)
+	if err != nil {
+		return err
+	}
+	entry := clonePreset(p)
+	entry.ID = ""
+	entry.Source = ""
+	raw, err := json.Marshal(entry)
+	if err != nil {
+		return err
+	}
+	m[p.ID] = raw
+	return writePresetFile(path, m)
+}
+
+// DeletePreset removes id from the presets file at path (no-op if absent).
+func DeletePreset(path, id string) error {
+	if _, ok := BuiltinPresets()[id]; ok {
+		return fmt.Errorf("%q is a built-in preset and cannot be deleted", id)
+	}
+	m, err := readPresetFile(path)
+	if err != nil {
+		return err
+	}
+	if _, ok := m[id]; !ok {
+		return nil
+	}
+	delete(m, id)
+	return writePresetFile(path, m)
+}
+
+// SortedPresetIDs lists ids with built-ins first (forge, bare), then customs
+// alphabetically — the order the toggle cycles through.
+func SortedPresetIDs(all map[string]Preset) []string {
+	ids := []string{}
+	for _, b := range []string{PresetForge, PresetBare} {
+		if _, ok := all[b]; ok {
+			ids = append(ids, b)
+		}
+	}
+	var custom []string
+	for id, p := range all {
+		if p.Source != PresetSourceBuiltin {
+			custom = append(custom, id)
+		}
+	}
+	sort.Strings(custom)
+	return append(ids, custom...)
+}
+
+// PresetSummary is a one-line description of what a (resolved) preset gives:
+// "bash, read · no skills · no extensions".
+func PresetSummary(p Preset) string {
+	part := func(label string, v *[]string) string {
+		switch {
+		case v == nil:
+			return "all " + label
+		case len(*v) == 0:
+			return "no " + label
+		default:
+			return strings.Join(*v, ", ")
+		}
+	}
+	tools := "default tools"
+	if p.Tools != nil {
+		tools = part("tools", p.Tools)
+	}
+	s := tools + " · " + part("skills", p.Skills) + " · " + part("extensions", p.Extensions)
+	if p.Prompt != nil && p.Prompt.Text != "" {
+		s += " · prompt " + p.Prompt.Mode
+	}
+	return s
 }

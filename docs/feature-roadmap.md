@@ -707,9 +707,110 @@ discovered APPEND_SYSTEM.md still applies.
 - M7: the footer segment is removed.
 
 **Residuals**:
-- No preset picker on `/new` yet; it re-resolves flag → setting → forge (story 2).
+- ~~No preset picker on `/new` yet~~ — resolved in P2: `/new` carries the current preset, and the preset can be toggled until the first message.
 - The legacy BT TUI footer doesn't show the preset.
 - Resuming a legacy session rewrites its file once to stamp the preset.
+
+---
+
+## P2 — Agent presets: `/presets` manager, toggle until the first message, `/settings` default — ✅ RESOLVED (2026-12-14)
+
+Story 2 of 5. It adds a way to create, edit and use presets without hand-editing JSON. The
+session rule is revised at the user's request: a preset can be changed until the first
+message is sent, and is locked after that.
+
+**Behaviour**:
+- **Toggling before the first message:**
+  - `alt+p` (`app.preset.cycle`, rebindable) moves to the next preset. The order is forge,
+    bare, then custom presets alphabetically, wrapping around.
+  - `/preset <id>` jumps straight to one; the id autocompletes.
+  - `/preset` alone shows the current preset, its summary and whether it is locked.
+  - Each switch replaces the empty session with a fresh one under the new preset
+    (`NewSessionRuntimeOptions.Preset`). Nothing is on disk yet, because sessions only
+    flush after the first assistant reply. The editor draft is kept, a notice shows the
+    summary, and the footer updates.
+- **Locked:** once the session has any message, `alt+p` and `/preset <id>` only show
+  `Preset is locked after the first message — /new starts a fresh session`.
+- **`/new`:** stays instant and starts under the current session's preset. Startup still
+  uses the `--preset` flag, then `defaultPreset`, then `forge`.
+- **`/presets` manager:**
+  - **List:** `+ New preset` first, then each id with its description and tags (source,
+    current, default).
+  - **Actions:** *Use now* (shows as locked once the session has messages), *Set as
+    default*, *Copy as new…*, and, for custom presets only, *Edit…* and *Delete* (with a
+    confirm step). Copying a built-in creates a preset with that built-in as its `base`.
+  - **Editor form** (a SettingsList):
+    - Id and Description: text inputs.
+    - Base: forge/bare.
+    - Tools / Skills / Extensions: checklists with an "inherit from base" row.
+    - Prompt mode (inherit/append/replace) and Prompt text (multi-line editor).
+    - Save to: user/project, then Save.
+  - Validation: the id is required, may not contain spaces or slashes, and may not be a
+    built-in id.
+  - Renaming a preset, or moving it to the other scope, removes the old entry.
+- **Checklist meaning:** inherit gives an omitted field (nil). Otherwise the result is an
+  explicit list, and an empty list means none (`[]`). Leaving inherit starts from the
+  base's value; forge's nil tools start from the default read/bash/edit/write.
+- **Candidate items:**
+  - Tools: the built-in tool names plus the tools registered in the session.
+  - Skills and extensions: `ListPresetCandidates`, which runs the plain package-manager
+    resolve with `MissingSourceSkip`, so nothing is installed or loaded. This covers
+    ancestor `.agents/skills` dirs, the same as the runtime.
+  - Names already in the draft are always listed, so nothing is silently dropped.
+- **`/settings`:** a "Default preset" submenu writes `defaultPreset`, and "Manage
+  presets…" opens the manager.
+- **Header:** the expanded hints list `alt+p`.
+
+**Code**:
+- `core/presets.go`: `Source` (builtin/user/project, not persisted); the `id` tag is
+  `omitempty`; plus `PresetFilePath`, `SavePreset`/`DeletePreset` (read-modify-write that
+  keeps other entries and refuses built-ins), `SortedPresetIDs` and `PresetSummary`.
+- `core/presets_candidates.go`.
+- `SettingsManager.SetDefaultPreset`.
+- `NewSessionRuntimeOptions.Preset`: pinned before the factory runs.
+- `interactive/presets.go`: lock, toggle, `/preset` and `/new` options, plus test seams
+  `replacePresetFn`/`syncPresetSwitch`.
+- `interactive/presets_manager.go` and `interactive/checklist.go`.
+- `settings_selector.go` items; `/preset` and `/presets` added to `BuiltinSlashCommands`.
+
+**Pre-existing bug fixed (tui `SettingsList`)**: `activateItem` changed a copy of the item
+(`at` returns by value). As a result:
+- a cycled value never moved past its second value, since every press emitted the same
+  next value;
+- submenu picks never showed in the list.
+
+This affected `/settings` (auto-compact, steering/follow-up mode, transport). It now
+writes back through `UpdateValue`, which also updates the filtered view.
+
+**Tests**:
+- `core/presets_manage_test.go`: save/delete round-trip, sources and paths, summary,
+  candidates (missing package skipped and not installed), `SetDefaultPreset` persists, and
+  `NewSession` pins.
+- `interactive/presets_test.go`: lock, switching while unlocked keeps the draft, locked
+  notice, unknown id and show, cycle wrapping, `/new` carry-over, checklist meaning, merging
+  draft names, the editor form typed end to end saving to project, built-in id rejection,
+  scope move, and the /settings default.
+- `tui/components/settingslist_test.go`.
+
+**Mutation-verified** (all 10 killed):
+- M1: lock check removed.
+- M2: inherit row ignored.
+- M3: save drops other entries.
+- M4: cycle doesn't wrap.
+- M5: `/new` drops the preset.
+- M6: draft names not merged.
+- M7: `NewSession` doesn't pin.
+- M8: no SettingsList write-back.
+- M9: scope move keeps the old entry.
+- M10: "none" becomes nil. This first survived because `SavePreset` normalises the value;
+  the checklist test was tightened to catch it.
+
+**Residuals**:
+- No manual run in the real TUI yet. The flows are covered by key-driven tests, not by a
+  live terminal.
+- The legacy BT TUI has no toggle or manager.
+- The candidate lists are computed when the editor opens; installing something while it is
+  open needs a reopen.
 
 ---
 

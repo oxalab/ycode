@@ -38,6 +38,8 @@ var BuiltinSlashCommands = []BuiltinSlashCommand{
 	{Name: "login", Description: "Configure provider authentication"},
 	{Name: "logout", Description: "Remove provider authentication"},
 	{Name: "new", Description: "Start a new session"},
+	{Name: "preset", Description: "Show or switch the agent preset (until the first message)"},
+	{Name: "presets", Description: "Manage agent presets"},
 	{Name: "compact", Description: "Manually compact the session context"},
 	{Name: "context", Description: "Show context window usage breakdown"},
 	{Name: "debug", Description: "Write rendered lines + message JSONL to the debug log"},

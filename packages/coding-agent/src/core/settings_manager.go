@@ -483,6 +483,15 @@ func (sm *SettingsManager) GetDefaultPreset() string {
 	return ""
 }
 
+// SetDefaultPreset persists defaultPreset in the user (global) settings.
+func (sm *SettingsManager) SetDefaultPreset(id string) {
+	sm.mu.Lock()
+	sm.global.DefaultPreset = &id
+	sm.markModified("defaultPreset", "")
+	sm.save()
+	sm.mu.Unlock()
+}
+
 func (sm *SettingsManager) GetQuietStartup() bool {
 	sm.mu.Lock()
 	defer sm.mu.Unlock()

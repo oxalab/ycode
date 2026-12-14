@@ -63,12 +63,17 @@ func NewSettingsList(items []SettingItem, maxVisible int, theme SettingsListThem
 	return s
 }
 
-// UpdateValue updates an item's current value.
+// UpdateValue updates an item's current value (in both the full and the
+// filtered view — they are separate slices once a search filter is applied).
 func (s *SettingsList) UpdateValue(id, newValue string) {
 	for i := range s.items {
 		if s.items[i].ID == id {
 			s.items[i].CurrentValue = newValue
-			return
+		}
+	}
+	for i := range s.filteredItems {
+		if s.filteredItems[i].ID == id {
+			s.filteredItems[i].CurrentValue = newValue
 		}
 	}
 }
@@ -235,7 +240,8 @@ func (s *SettingsList) activateItem() {
 		s.submenuItemIndex = &idx
 		s.submenuComponent = item.Submenu(item.CurrentValue, func(selected string) {
 			if selected != "" {
-				item.CurrentValue = selected
+				// item is a copy (at returns by value): write back via UpdateValue.
+				s.UpdateValue(item.ID, selected)
 				if s.onChange != nil {
 					s.onChange(item.ID, selected)
 				}
@@ -251,7 +257,7 @@ func (s *SettingsList) activateItem() {
 			}
 		}
 		next := (curIdx + 1) % len(item.Values)
-		item.CurrentValue = item.Values[next]
+		s.UpdateValue(item.ID, item.Values[next])
 		if s.onChange != nil {
 			s.onChange(item.ID, item.Values[next])
 		}

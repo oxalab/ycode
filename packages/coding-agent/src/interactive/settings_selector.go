@@ -87,6 +87,9 @@ type SettingsSelectorConfig struct {
 	AvailableThinkingLevels []sdk.ThinkingLevel
 	Theme                  string
 	AvailableThemes        []string
+	// ycode: agent presets. DefaultPreset "" hides the item.
+	DefaultPreset    string
+	AvailablePresets []components.SelectItem
 }
 
 // SettingsSelectorCallbacks fires on each change. Each maps to a SettingsManager
@@ -99,6 +102,8 @@ type SettingsSelectorCallbacks struct {
 	OnThinkingLevelChange func(sdk.ThinkingLevel)
 	OnThemeChange         func(string)
 	OnThemePreview        func(string)
+	OnDefaultPresetChange func(string)
+	OnOpenPresets         func()
 	OnCancel              func()
 }
 
@@ -184,6 +189,36 @@ func newSettingsSelector(cfg SettingsSelectorConfig, cb SettingsSelectorCallback
 				func(value string) { cb.OnThemePreview(value) })      // preview
 		},
 	})
+
+	// Default preset submenu + "Manage presets" (ycode: agent presets).
+	if cfg.DefaultPreset != "" && cb.OnDefaultPresetChange != nil {
+		presetOpts := cfg.AvailablePresets
+		items = append(items, components.SettingItem{
+			ID:           "default-preset",
+			Label:        "Default preset",
+			Description:  "Agent preset new sessions start with (--preset overrides)",
+			CurrentValue: cfg.DefaultPreset,
+			Submenu: func(currentValue string, done func(selected string)) tui.Component {
+				return newSelectSubmenu("Default preset", "Agent preset new sessions start with",
+					presetOpts, currentValue, th,
+					func(value string) { cb.OnDefaultPresetChange(value); done(value) },
+					func() { done("") },
+					nil)
+			},
+		})
+	}
+	if cb.OnOpenPresets != nil {
+		items = append(items, components.SettingItem{
+			ID:           "presets",
+			Label:        "Manage presets…",
+			Description:  "Create, edit and delete agent presets (/presets)",
+			CurrentValue: "↵",
+			Submenu: func(string, func(string)) tui.Component {
+				cb.OnOpenPresets()
+				return nil
+			},
+		})
+	}
 
 	list := components.NewSettingsList(items, 10, buildSettingsListTheme(th),
 		func(id, newValue string) {
