@@ -217,6 +217,17 @@ func (s *AgentSession) Reload() error {
 	return nil
 }
 
+// ExtensionLoadErrors returns the extensions that failed in the last load.
+func (s *AgentSession) ExtensionLoadErrors() []extensions.ExtensionLoadError {
+	if s.resourceLoader == nil {
+		return nil
+	}
+	if res := s.resourceLoader.GetExtensions(); res != nil {
+		return res.Errors
+	}
+	return nil
+}
+
 // ============================================================================
 // HTML Export
 // ============================================================================

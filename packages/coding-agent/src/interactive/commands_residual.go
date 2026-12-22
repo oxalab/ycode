@@ -126,9 +126,24 @@ func (o *Orchestrator) cmdReload() {
 			return
 		}
 		o.applyTerminalSettings()
-		o.engine.Mutate(func() { o.addNotice(o.th.Fg("dim", "Resources reloaded")) })
+		o.engine.Mutate(o.showReloadResult)
 		o.engine.RequestRender()
 	}()
+}
+
+// showReloadResult reports a finished reload. Extensions that failed to load are
+// listed: they don't fail the reload, and would otherwise go unnoticed until
+// the next startup, where they are fatal. Render lock held.
+func (o *Orchestrator) showReloadResult() {
+	errs := o.session.ExtensionLoadErrors()
+	if len(errs) == 0 {
+		o.addNotice(o.th.Fg("dim", "Resources reloaded"))
+		return
+	}
+	for _, e := range errs {
+		o.addNotice(o.th.Fg("error", fmt.Sprintf("Failed to load extension %q: %s", e.Path, e.Error)))
+	}
+	o.addNotice(o.th.Fg("warning", "Reloaded, except for the extensions above. Fix them before restarting: ycode won't start while they are broken."))
 }
 
 // cmdHotkeys renders the active keybindings in the chat (reference

@@ -86,6 +86,7 @@ func (s *AgentSession) rebuildSystemPrompt(toolNames []string) string {
 		SelectedTools:     validToolNames,
 		ToolSnippets:      toolSnippets,
 		PromptGuidelines:  promptGuidelines,
+		GuidesDir:         s.guidesDir,
 	}
 	return BuildSystemPrompt(s.baseSystemPromptOptions)
 }

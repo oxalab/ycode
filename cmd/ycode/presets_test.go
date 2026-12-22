@@ -191,3 +191,54 @@ func TestPresetTools(t *testing.T) {
 		t.Errorf("[] → %v, want non-nil empty", got)
 	}
 }
+
+// Workshop keeps the default tools and prompt, appends its guide, and pins no
+// machine-specific path in the session header.
+func TestFactoryWorkshopPreset(t *testing.T) {
+	agentDir, cwd := t.TempDir(), t.TempDir()
+	sm := core.NewInMemorySession(cwd)
+	s := newFactoryRuntime(t, cli.Args{Preset: core.PresetWorkshop}, agentDir, cwd, sm)
+	if got := sortedTools(s); !reflect.DeepEqual(got, []string{"bash", "edit", "read", "write"}) {
+		t.Errorf("workshop tools = %v, want the defaults", got)
+	}
+	guide := filepath.Join(agentDir, "guides", "extensions.md")
+	if _, err := os.Stat(guide); err != nil {
+		t.Errorf("guide not written: %v", err)
+	}
+	prompt := s.GetSystemPrompt()
+	for _, want := range []string{filepath.ToSlash(guide), "You are in the workshop"} {
+		if !strings.Contains(prompt, want) {
+			t.Errorf("system prompt lacks %q", want)
+		}
+	}
+	p := sm.GetPreset()
+	if p == nil || p.ID != core.PresetWorkshop || p.Prompt == nil {
+		t.Fatalf("pinned preset = %+v", p)
+	}
+	if strings.Contains(p.Prompt.Text, filepath.Base(agentDir)) || strings.Contains(p.Prompt.Text, filepath.ToSlash(agentDir)) {
+		t.Errorf("pinned prompt holds a machine path:\n%s", p.Prompt.Text)
+	}
+}
+
+// Unwritable guides cost a warning and the prompt section, not the session.
+func TestFactoryGuidesFailureIsWarning(t *testing.T) {
+	agentDir, cwd := t.TempDir(), t.TempDir()
+	writeFile(t, filepath.Join(agentDir, "guides"), "in the way")
+	auth := core.NewAuthStorage(filepath.Join(agentDir, "auth.json"))
+	res, err := createRuntimeFactory(cli.Args{}, nil, nil, nil, nil, auth)(core.CreateAgentSessionRuntimeFactoryOptions{
+		Cwd: cwd, AgentDir: agentDir, SessionManager: core.NewInMemorySession(cwd),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	found := false
+	for _, d := range res.Diagnostics {
+		found = found || d.Type == core.DiagnosticWarning && strings.Contains(d.Message, "write guides")
+	}
+	if !found {
+		t.Errorf("diagnostics = %+v, want a guides warning", res.Diagnostics)
+	}
+	if strings.Contains(res.Session.GetSystemPrompt(), "Ycode documentation") {
+		t.Error("prompt names guides that were not written")
+	}
+}

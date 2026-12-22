@@ -110,6 +110,7 @@ type AgentSessionConfig struct {
 	AllowedToolNames     []string
 	ExtensionRunnerRef   *ExtensionRunnerRef
 	SessionStartEvent    *extensions.SessionStartEvent
+	GuidesDir            string // see BuildSystemPromptOptions.GuidesDir
 
 	// Runtime session-replacement callbacks — injected by AgentSessionRuntime
 	OnNewSession    func(opts map[string]any) (map[string]bool, error)

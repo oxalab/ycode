@@ -139,11 +139,11 @@ func TestCyclePresetWraps(t *testing.T) {
 	if err := core.SavePreset(filepath.Join(os.Getenv(config.EnvAgentDir), core.PresetsFile), core.Preset{ID: "logo", Base: "bare"}); err != nil {
 		t.Fatal(err)
 	}
-	for i := 0; i < 3; i++ {
+	for i := 0; i < 4; i++ {
 		o.cyclePreset()
 	}
-	if !reflect.DeepEqual(*switched, []string{"bare", "logo", "forge"}) {
-		t.Errorf("cycle order = %v, want [bare logo forge]", *switched)
+	if !reflect.DeepEqual(*switched, []string{"bare", "workshop", "logo", "forge"}) {
+		t.Errorf("cycle order = %v, want [bare workshop logo forge]", *switched)
 	}
 }
 
@@ -356,5 +356,18 @@ func TestSettingsSelectorDefaultPreset(t *testing.T) {
 	}
 	if out := strings.Join(sel.Render(120), "\n"); !strings.Contains(out, "bare") {
 		t.Errorf("settings list should show the new value:\n%s", out)
+	}
+}
+
+// The Base row offers every built-in, workshop included.
+func TestPresetEditorBaseOffersWorkshop(t *testing.T) {
+	o, _ := newPresetTestOrchestrator(t)
+	o.openPresetEditor(presetDraft{p: core.Preset{ID: "x", Base: core.PresetBare}, scope: core.PresetSourceUser})
+	form := currentSelector(t, o)
+	form.HandleInput(keyDown) // description
+	form.HandleInput(keyDown) // base
+	form.HandleInput(keyEnter)
+	if out := strings.Join(form.(tui.Component).Render(120), "\n"); !strings.Contains(out, "workshop") {
+		t.Errorf("base after bare should be workshop:\n%s", out)
 	}
 }

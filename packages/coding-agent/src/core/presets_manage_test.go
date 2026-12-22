@@ -119,7 +119,7 @@ func TestPresetFilePathAndSources(t *testing.T) {
 			t.Errorf("%s source = %q, want %q", id, all[id].Source, want)
 		}
 	}
-	if got := SortedPresetIDs(all); !reflect.DeepEqual(got, []string{"forge", "bare", "p1", "u1"}) {
+	if got := SortedPresetIDs(all); !reflect.DeepEqual(got, []string{"forge", "bare", "workshop", "p1", "u1"}) {
 		t.Errorf("SortedPresetIDs = %v", got)
 	}
 }

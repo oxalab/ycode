@@ -69,6 +69,7 @@ type CreateAgentSessionFromServicesOptions struct {
 	Tools             []string
 	NoTools           any // "all" | "builtin"
 	CustomTools       []extensions.ToolDefinition
+	GuidesDir         string // see CreateAgentSessionOptions.GuidesDir
 }
 
 // ScopedModelEntry: One entry in the scoped-models list.
@@ -285,6 +286,7 @@ func CreateAgentSessionFromServices(opts CreateAgentSessionFromServicesOptions) 
 		NoTools:           noTools,
 		CustomTools:       customTools,
 		SessionStartEvent: opts.SessionStartEvent,
+		GuidesDir:         opts.GuidesDir,
 	})
 }
 

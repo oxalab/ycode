@@ -96,6 +96,7 @@ type AgentSession struct {
 	// System prompt
 	baseSystemPrompt        string
 	baseSystemPromptOptions BuildSystemPromptOptions
+	guidesDir               string
 
 	// Track last assistant for auto-compaction
 	lastAssistantMessage any // AssistantMessage
@@ -115,6 +116,7 @@ func NewAgentSession(config AgentSessionConfig) *AgentSession {
 		resourceLoader:         config.ResourceLoader,
 		customTools:            config.CustomTools,
 		cwd:                    config.Cwd,
+		guidesDir:              config.GuidesDir,
 		modelRegistry:          config.ModelRegistry,
 		extensionRunnerRef:     config.ExtensionRunnerRef,
 		initialActiveToolNames: config.InitialActiveToolNames,

@@ -480,7 +480,7 @@ Options:
   --no-builtin-tools, -nbt       Disable built-in tools by default but keep extension/custom tools enabled
   --tools, -t <tools>            Comma-separated allowlist of tool names to enable
                                  Applies to built-in, extension, and custom tools
-  --preset <id>                  Agent preset for new sessions: forge (default), bare, or a custom id
+  --preset <id>                  Agent preset for new sessions: forge (default), bare, workshop, or a custom id
                                  from presets.json; pinned in the session (resume/fork keep it)
   --thinking <level>             Set thinking level: off, minimal, low, medium, high, xhigh
   --extension, -e <path>         Load an extension file (can be used multiple times)

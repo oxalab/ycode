@@ -350,7 +350,7 @@ func (o *Orchestrator) openPresetEditor(d presetDraft) {
 				return textInput("Description", draft.p.Description, func(v string) { draft.p.Description = v }, done)
 			}},
 		{ID: "base", Label: "Base", Description: "Built-in preset that 'inherit' fields come from",
-			CurrentValue: draft.p.Base, Values: []string{core.PresetForge, core.PresetBare}},
+			CurrentValue: draft.p.Base, Values: core.BuiltinPresetIDs()},
 		{ID: "tools", Label: "Tools", Description: "Active tools (inherit = base's tools)",
 			CurrentValue: listSummary(draft.p.Tools),
 			Submenu: func(cur string, done func(string)) tui.Component {
