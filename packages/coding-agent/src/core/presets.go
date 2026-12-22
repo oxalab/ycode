@@ -67,7 +67,6 @@ const workshopPrompt = `You are in the workshop: besides normal coding, you help
 When asked for one of these:
 - First read the guide listed under "Ycode documentation" and the closest example. Use only what the guide lists.
 - Write each extension as a single .ts file in .ycode/extensions/ under the current working directory. Use the ycode agent directory's extensions/ folder only if the user wants it in every project.
-- A tool's execute function must not be async.
 - Presets go in presets.json, as the presets guide describes. Keep the entries already there.
 - Never read or change auth.json or models.json in the ycode agent directory.
 - You can't reload ycode yourself. When an extension is ready, ask the user to run /reload and say how to try it. If /reload reports an error, fix the file. New or edited presets apply to new sessions only.`

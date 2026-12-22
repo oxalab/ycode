@@ -218,6 +218,8 @@ type InputEvent struct {
 	Text   string      `json:"text"`
 	Images []any       `json:"images,omitempty"`
 	Source InputSource `json:"inputSource"`
+	// PiSource repeats Source under pi's field name. Set by the runner.
+	PiSource InputSource `json:"source"`
 }
 
 type InputEventResult struct {
@@ -231,6 +233,8 @@ type ToolCallEvent struct {
 	ToolCallID string `json:"toolCallId"`
 	ToolName   string `json:"toolName"`
 	Args       any    `json:"args"`
+	// Input repeats Args under pi's field name. Set by the runner.
+	Input any `json:"input"`
 }
 
 type ToolCallEventResult struct {
@@ -243,8 +247,14 @@ type ToolResultEvent struct {
 	ToolCallID string `json:"toolCallId"`
 	ToolName   string `json:"toolName"`
 	Args       any    `json:"args"`
-	Result     any    `json:"result"`
-	IsError    bool   `json:"isError"`
+	// Input repeats Args under pi's field name. Set by the runner.
+	Input any `json:"input"`
+	// Content is the tool's output blocks, what the model reads.
+	Content []any `json:"content"`
+	// Details is the tool's structured data; Result is its older name.
+	Details any  `json:"details"`
+	Result  any  `json:"result"`
+	IsError bool `json:"isError"`
 }
 
 type ToolResultEventResult struct {

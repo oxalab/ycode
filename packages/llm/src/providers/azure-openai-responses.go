@@ -497,5 +497,6 @@ func buildAzureOpenAIResponsesSimpleOptions(model src.Model[src.Api], options *s
 		CacheRetention:  &base.CacheRetention,
 		Context:         base.Context,
 		ReasoningEffort: reasoningEffort,
+		OnPayload:       adaptOnPayload(base.OnPayload),
 	}
 }

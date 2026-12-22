@@ -152,8 +152,12 @@ type AgentLoopConfig struct {
 	BeforeToolCall func(ctx BeforeToolCallContext, signal context.Context) (*BeforeToolCallResult, error)
 	// Called after a tool finishes executing, before tool_execution_end and message events are emitted
 	AfterToolCall func(ctx AfterToolCallContext, signal context.Context) (*AfterToolCallResult, error)
-	// Optional callbacks forwarded to the stream function
-	OnPayload func(payload []byte)
+	// Called with each finished message just before its message_end event. The
+	// message it returns takes the original's place everywhere: the event, the
+	// loop's context and the run's result. It must keep the concrete type; a
+	// different one (or nil) keeps the original.
+	OnMessageEnd func(message AgentMessage, signal context.Context) AgentMessage
+	// Optional callback forwarded to the stream function
 	OnResponse func(response *llm.StreamOptions)
 }
 
@@ -271,6 +275,9 @@ type AgentState interface {
 	// SetAfterToolCall installs a post-tool-call hook (nil clears it).
 	// Extensions use this to observe or modify tool results.
 	SetAfterToolCall(fn func(ctx AfterToolCallContext, signal context.Context) (*AfterToolCallResult, error))
+	// SetOnMessageEnd installs a hook that may replace each finished message
+	// before its message_end event goes out (nil clears it).
+	SetOnMessageEnd(fn func(message AgentMessage, signal context.Context) AgentMessage)
 	// IsStreaming returns true while agent is processing
 	IsStreaming() bool
 	// IsStreamingMessage returns the partial assistant message if streaming

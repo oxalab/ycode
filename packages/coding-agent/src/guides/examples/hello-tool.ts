@@ -1,5 +1,5 @@
-// A tool the model can call. `execute` must be a plain (not async) function:
-// ycode does not wait for a promise, so an async execute returns nothing.
+// A tool the model can call. `execute` may also be async: ycode waits for the
+// promise, and a rejection is reported to the model as a failed call.
 export default function (pi: any) {
   pi.registerTool({
     name: "hello",

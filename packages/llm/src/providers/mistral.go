@@ -164,6 +164,7 @@ func StreamSimpleMistral(model src.Model[src.Api], context src.ChatContext, opti
 		Headers:     base.Headers,
 		SessionID:   base.SessionID,
 		Context:     base.Context,
+		OnPayload:   adaptOnPayload(base.OnPayload),
 	}
 
 	level := ""

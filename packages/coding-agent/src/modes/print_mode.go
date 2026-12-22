@@ -151,11 +151,14 @@ func RunPrintMode(runtimeHost *core.AgentSessionRuntime, options PrintModeOption
 		if err := session.Prompt(options.InitialMessage, &core.PromptOptions{Images: options.InitialImages}); err != nil {
 			return 1, err
 		}
+		// A command may have sent a message of its own; its answer is the output.
+		session.WaitForExtensionMessages()
 	}
 	for _, msg := range options.Messages {
 		if err := session.Prompt(msg, &core.PromptOptions{}); err != nil {
 			return 1, err
 		}
+		session.WaitForExtensionMessages()
 	}
 
 	// --- Text mode: emit the last assistant message's text (TS text-mode block) ---

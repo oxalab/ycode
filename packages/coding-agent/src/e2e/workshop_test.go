@@ -72,6 +72,11 @@ func TestWorkshopPresetWithExampleExtensions(t *testing.T) {
 		t.Fatalf("/mark did not run; stderr:\n%s", p.stderr.String())
 	}
 	p.send(map[string]any{"id": "p1", "type": "prompt", "message": "go"})
+	ask := p.waitUIRequest("confirm", rpcWait)
+	if ask == nil {
+		t.Fatalf("the gate did not ask; stderr:\n%s", p.stderr.String())
+	}
+	p.respondUI(ask["id"].(string), map[string]any{"confirmed": false})
 	p.waitAgentEndN(t, 1, 60*time.Second)
 
 	if n := len(srv.bodies()); n != 3 {

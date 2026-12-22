@@ -848,18 +848,68 @@ describe a tool, command or preset, the agent writes it, you run `/reload`.
 - 12 mutants, all killed (the manager's Base row survived at first and got a test).
 
 **Residuals — extension host gaps found while writing the guide** (it documents them as limits):
-- An `async` tool `execute` returns `{}` to the model with no error, and an async throw is
-  swallowed. An async `tool_call` handler can't block. Most pi extensions are async.
-- Handler return values are ignored for `before_agent_start`, `context`, `input`,
-  `resources_discover`, `user_bash` and `before_provider_request`; the runner asserts Go
-  struct types that JS never produces. A `tool_result` return is mangled and loses `isError`.
-- By reading, not reproduced: a `message_end` replacement from JS would panic on
-  `replacement.(sdk.AgentMessage)`, and `pi.sendUserMessage` can deadlock because the turn
-  runs while the JS lock is held.
+- ~~Async tools and handlers, ignored handler return values, the `message_end` panic and the
+  `pi.sendUserMessage` deadlock~~: fixed, see X1 below.
 - `session_shutdown` and `user_bash` never reach handlers; `session_before_tree` and
   `session_tree` are never emitted; `registerShortcut` and `registerMessageRenderer` are
   accepted but never used.
 - The login help still points to `providers.md` and `models.md`, which don't exist.
+
+---
+
+## X1 — JS extension host: async functions and handler return values — ✅ RESOLVED (2026-12-22)
+
+Extensions written the way pi's are, with `async` functions and values returned from handlers,
+used to fail silently. They now behave as in pi.
+
+**Behaviour**:
+- **Async tools:** `execute` is awaited and a rejection becomes a tool error with the bare
+  message. An abort ends the wait at once and the late result is dropped.
+- **Async event handlers** are awaited until they settle or the run is aborted. A `tool_call`
+  handler can block after `await ctx.ui.confirm(...)`. A handler that throws or rejects now
+  **blocks** the call; it used to be reported and let through.
+- **Return values** count for `input`, `before_agent_start`, `context`, `tool_result`,
+  `message_end`, `before_provider_request` and `resources_discover`. `user_bash` results are
+  read too, but the event is still never emitted.
+- `message_end` replacements reach the event, the next request, agent state and the session
+  file. `before_agent_start` system prompts last one prompt.
+- A returned message that can't be read is reported and the original is kept.
+- `pi.sendUserMessage` returns at once and its turn runs in the background. Print mode waits
+  for that turn.
+- Commands are still not awaited, but a late rejection is now reported.
+- `/reload` and session replacement stop the old extensions' `setInterval`s.
+
+**How**:
+- `extensions/js_async.go`: `__piStart` attaches `.then` handlers and always completes with a
+  string (F2's QJS_Eval gotcha); Go waits with `j.mu` released. Timers are Go-backed, because
+  the engine's own `setTimeout` held the lock for the whole delay.
+- `runner.go`: `handlerResult[T]` reads a Go struct or a JS object.
+- `core/extension_messages.go`: messages to and from JS. The session file format is unchanged.
+- `agent-sdk`: `OnMessageEnd`, called just before `message_end` goes out. The hook runs on the
+  session's event queue, so handlers see events in order.
+- `llm/providers`: every simple-options path forwards `OnPayload`.
+
+**Tests**:
+- `extensions/js_async_test.go`, `extensions/runner_results_test.go`,
+  `core/extension_messages_test.go`, `agent-sdk/message_end_hook_test.go`,
+  `providers/on_payload_test.go`.
+- `e2e/async_extension_test.go`: the real binary, over RPC and in print mode.
+- 37 mutants, all killed with `-count=3`. One survived at first and exposed a branch that did
+  nothing (removed); another needed a test for images that arrive as maps.
+
+**Residuals**:
+- The openai-completions, openai-responses and anthropic simple-options builders drop `Context`,
+  `TimeoutMs` and `MaxRetries`. So a run aborted during a tool call still sends one more
+  provider request (seen in e2e with openai-completions).
+- A `message_end` handler that never settles for a message finished after the abort holds the
+  run for good, as in pi.
+- Handlers get a copy of the event, so pi's in-place edits (`event.input.x = ...`) do nothing.
+- `pi.sendMessage({ customType, content })` stores the whole object as the content, so the
+  model gets an empty message. The string form works.
+- `after_provider_response` is never delivered; `turn_end` lacks pi's `toolResults`.
+- The agent loop leaves steering messages out of its returned messages and `agent_end`; pi
+  includes them (agent-loop.ts:187).
+- `Agent.Subscribe`'s unsubscribe function never removes the listener.
 
 ---
 

@@ -2,7 +2,10 @@ package extensions
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
+	"reflect"
 	"strings"
 	"sync"
 )
@@ -316,18 +319,45 @@ func (r *ExtensionRunner) GetShortcutDiagnostics() []any {
 }
 
 func (r *ExtensionRunner) Invalidate(message string) {
-	if r.staleMessage == "" {
-		if message == "" {
-			message = "This extension ctx is stale after session replacement or reload."
-		}
+	if message == "" {
+		message = "This extension ctx is stale after session replacement or reload."
+	}
+	r.mu.Lock()
+	first := r.staleMessage == ""
+	if first {
 		r.staleMessage = message
+	}
+	r.mu.Unlock()
+	if first {
 		r.runtime.Invalidate(message)
 	}
 }
 
+// IsStale reports whether the runner was invalidated. Every Emit method panics
+// from then on.
+func (r *ExtensionRunner) IsStale() bool {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return r.staleMessage != ""
+}
+
+// IgnoreStale runs fn and swallows the panic an invalidated runner raises. For
+// work that can still be in flight when its session is replaced.
+func (r *ExtensionRunner) IgnoreStale(fn func()) {
+	defer func() {
+		if p := recover(); p != nil && !r.IsStale() {
+			panic(p)
+		}
+	}()
+	fn()
+}
+
 func (r *ExtensionRunner) assertActive() {
-	if r.staleMessage != "" {
-		panic(r.staleMessage)
+	r.mu.RLock()
+	message := r.staleMessage
+	r.mu.RUnlock()
+	if message != "" {
+		panic(message)
 	}
 }
 
@@ -475,6 +505,50 @@ var sessionBeforeEvents = map[string]bool{
 	"session_before_tree":    true,
 }
 
+// handlerResult reads what an event handler returned: *T from a Go handler, or
+// a JS object (already decoded to map[string]any) converted through T's json
+// tags. nil for no result; anything that is not an object counts as none, like
+// the reference's property reads on it.
+func handlerResult[T any](result any) (*T, error) {
+	switch v := result.(type) {
+	case *T:
+		return v, nil
+	case T:
+		return &v, nil
+	case map[string]any:
+		b, err := json.Marshal(v)
+		if err != nil {
+			return nil, fmt.Errorf("handler result: %w", err)
+		}
+		out := new(T)
+		if err := json.Unmarshal(b, out); err != nil {
+			return nil, fmt.Errorf("handler result: %w", err)
+		}
+		return out, nil
+	}
+	return nil, nil
+}
+
+// messageRole reads the role of a message in either form (typed or decoded JS).
+// Tool results are "tool" here and "toolResult" in pi; both names mean the same.
+func messageRole(msg any) string {
+	var probe struct {
+		Role string `json:"role"`
+	}
+	switch m := msg.(type) {
+	case interface{ Role() string }: // the app's own messages
+		probe.Role = m.Role()
+	default:
+		if b, err := json.Marshal(msg); err == nil {
+			_ = json.Unmarshal(b, &probe)
+		}
+	}
+	if probe.Role == "toolResult" {
+		return "tool"
+	}
+	return probe.Role
+}
+
 func (r *ExtensionRunner) Emit(ctx context.Context, event any) (any, error) {
 	extCtx := r.CreateContext()
 
@@ -498,11 +572,7 @@ func (r *ExtensionRunner) Emit(ctx context.Context, event any) (any, error) {
 		for _, handler := range handlers {
 			result, err := handler(event, extCtx)
 			if err != nil {
-				r.EmitError(ExtensionError{
-					ExtensionPath: ext.Path,
-					Event:         eventType,
-					Error:         err.Error(),
-				})
+				r.EmitError(newExtensionError(ext.Path, eventType, err))
 				continue
 			}
 
@@ -524,6 +594,9 @@ func (r *ExtensionRunner) Emit(ctx context.Context, event any) (any, error) {
 	return nil, nil
 }
 
+// EmitMessageEnd returns the replacement message, or nil when no handler made
+// one. Each handler sees the previous one's replacement; one with another role
+// is refused.
 func (r *ExtensionRunner) EmitMessageEnd(ctx context.Context, event *MessageEndEvent) (any, error) {
 	extCtx := r.CreateContext()
 	currentMessage := event.Message
@@ -536,21 +609,21 @@ func (r *ExtensionRunner) EmitMessageEnd(ctx context.Context, event *MessageEndE
 		}
 
 		for _, handler := range handlers {
-			result, err := handler(event, extCtx)
+			result, err := handler(&MessageEndEvent{Type: event.Type, Message: currentMessage}, extCtx)
+			var res *MessageEndEventResult
+			if err == nil {
+				res, err = handlerResult[MessageEndEventResult](result)
+			}
+			if err == nil && res != nil && res.Message != nil && messageRole(res.Message) != messageRole(currentMessage) {
+				err = errors.New("message_end handlers must return a message with the same role")
+			}
 			if err != nil {
-				r.EmitError(ExtensionError{
-					ExtensionPath: ext.Path,
-					Event:         "message_end",
-					Error:         err.Error(),
-				})
+				r.EmitError(newExtensionError(ext.Path, "message_end", err))
 				continue
 			}
-
-			if resultMap, ok := result.(map[string]any); ok {
-				if msg, ok := resultMap["message"]; ok && msg != nil {
-					currentMessage = msg
-					modified = true
-				}
+			if res != nil && res.Message != nil {
+				currentMessage = res.Message
+				modified = true
 			}
 		}
 	}
@@ -561,10 +634,17 @@ func (r *ExtensionRunner) EmitMessageEnd(ctx context.Context, event *MessageEndE
 	return nil, nil
 }
 
+// EmitToolResult runs the tool_result handlers. Each sees the changes of those
+// before it; the result carries only the parts some handler changed (nil when
+// none did).
 func (r *ExtensionRunner) EmitToolResult(ctx context.Context, event *ToolResultEvent) (*ToolResultEventResult, error) {
 	extCtx := r.CreateContext()
 	currentEvent := *event
-	modified := false
+	currentEvent.Input = event.Args
+	if currentEvent.Details == nil {
+		currentEvent.Details = event.Result
+	}
+	var changed ToolResultEventResult
 
 	for _, ext := range r.extensions {
 		handlers, ok := ext.Handlers["tool_result"]
@@ -573,48 +653,46 @@ func (r *ExtensionRunner) EmitToolResult(ctx context.Context, event *ToolResultE
 		}
 
 		for _, handler := range handlers {
-			result, err := handler(&currentEvent, extCtx)
+			handlerEvent := currentEvent
+			result, err := handler(&handlerEvent, extCtx)
+			var res *ToolResultEventResult
+			if err == nil {
+				res, err = handlerResult[ToolResultEventResult](result)
+			}
 			if err != nil {
-				r.EmitError(ExtensionError{
-					ExtensionPath: ext.Path,
-					Event:         "tool_result",
-					Error:         err.Error(),
-				})
+				r.EmitError(newExtensionError(ext.Path, "tool_result", err))
 				continue
 			}
-
-			if resultMap, ok := result.(map[string]any); ok {
-				if content, ok := resultMap["content"]; ok {
-					currentEvent.Result = content
-					modified = true
-				}
-				if details, ok := resultMap["details"]; ok {
-					currentEvent.Result = details
-					modified = true
-				}
-				if isError, ok := resultMap["isError"]; ok {
-					if b, ok := isError.(bool); ok {
-						currentEvent.IsError = b
-						modified = true
-					}
-				}
+			if res == nil {
+				continue
+			}
+			if res.Content != nil {
+				currentEvent.Content, changed.Content = res.Content, res.Content
+			}
+			if res.Details != nil {
+				currentEvent.Details, currentEvent.Result, changed.Details = res.Details, res.Details, res.Details
+			}
+			if res.IsError != nil {
+				currentEvent.IsError, changed.IsError = *res.IsError, res.IsError
 			}
 		}
 	}
 
-	if !modified {
+	if changed.Content == nil && changed.Details == nil && changed.IsError == nil {
 		return nil, nil
 	}
-
-	return &ToolResultEventResult{
-		Content: []any{currentEvent.Result},
-		Details: currentEvent.Result,
-	}, nil
+	return &changed, nil
 }
 
+// EmitToolCall asks the tool_call handlers whether a call may run. The first
+// one to block wins. A handler that fails is reported and also returned as the
+// error, which the caller treats as a block: a permission gate that broke must
+// not let the call through.
 func (r *ExtensionRunner) EmitToolCall(ctx context.Context, event *ToolCallEvent) (*ToolCallEventResult, error) {
 	extCtx := r.CreateContext()
-	var result *ToolCallEventResult
+	withInput := *event
+	withInput.Input = event.Args
+	event = &withInput
 
 	for _, ext := range r.extensions {
 		handlers, ok := ext.Handlers["tool_call"]
@@ -623,26 +701,22 @@ func (r *ExtensionRunner) EmitToolCall(ctx context.Context, event *ToolCallEvent
 		}
 
 		for _, handler := range handlers {
-			handlerResult, err := handler(event, extCtx)
-			if err != nil {
-				r.EmitError(ExtensionError{
-					ExtensionPath: ext.Path,
-					Event:         "tool_call",
-					Error:         err.Error(),
-				})
-				continue
+			result, err := handler(event, extCtx)
+			var res *ToolCallEventResult
+			if err == nil {
+				res, err = handlerResult[ToolCallEventResult](result)
 			}
-
-			if resultMap, ok := handlerResult.(map[string]any); ok {
-				if block, _ := resultMap["block"].(bool); block {
-					reason, _ := resultMap["reason"].(string)
-					return &ToolCallEventResult{Block: true, Reason: reason}, nil
-				}
+			if err != nil {
+				r.EmitError(newExtensionError(ext.Path, "tool_call", err))
+				return nil, err
+			}
+			if res != nil && res.Block {
+				return res, nil
 			}
 		}
 	}
 
-	return result, nil
+	return nil, nil
 }
 
 func (r *ExtensionRunner) EmitUserBash(ctx context.Context, event *UserBashEvent) (*UserBashEventResult, error) {
@@ -656,19 +730,16 @@ func (r *ExtensionRunner) EmitUserBash(ctx context.Context, event *UserBashEvent
 
 		for _, handler := range handlers {
 			result, err := handler(event, extCtx)
+			var res *UserBashEventResult
+			if err == nil {
+				res, err = handlerResult[UserBashEventResult](result)
+			}
 			if err != nil {
-				r.EmitError(ExtensionError{
-					ExtensionPath: ext.Path,
-					Event:         "user_bash",
-					Error:         err.Error(),
-				})
+				r.EmitError(newExtensionError(ext.Path, "user_bash", err))
 				continue
 			}
-
-			if result != nil {
-				if resultMap, ok := result.(*UserBashEventResult); ok {
-					return resultMap, nil
-				}
+			if res != nil {
+				return res, nil
 			}
 		}
 	}
@@ -690,17 +761,16 @@ func (r *ExtensionRunner) EmitContext(ctx context.Context, messages []any) ([]an
 		for _, handler := range handlers {
 			event := &ContextEvent{Type: "context", Messages: currentMessages}
 			result, err := handler(event, extCtx)
+			var res *ContextEventResult
+			if err == nil {
+				res, err = handlerResult[ContextEventResult](result)
+			}
 			if err != nil {
-				r.EmitError(ExtensionError{
-					ExtensionPath: ext.Path,
-					Event:         "context",
-					Error:         err.Error(),
-				})
+				r.EmitError(newExtensionError(ext.Path, "context", err))
 				continue
 			}
-
-			if resultMap, ok := result.(*ContextEventResult); ok && resultMap.Messages != nil {
-				currentMessages = resultMap.Messages
+			if res != nil && res.Messages != nil {
+				currentMessages = res.Messages
 			}
 		}
 	}
@@ -722,11 +792,7 @@ func (r *ExtensionRunner) EmitBeforeProviderRequest(ctx context.Context, payload
 			event := &BeforeProviderRequestEvent{Type: "before_provider_request", Payload: currentPayload}
 			result, err := handler(event, extCtx)
 			if err != nil {
-				r.EmitError(ExtensionError{
-					ExtensionPath: ext.Path,
-					Event:         "before_provider_request",
-					Error:         err.Error(),
-				})
+				r.EmitError(newExtensionError(ext.Path, "before_provider_request", err))
 				continue
 			}
 
@@ -766,37 +832,35 @@ func (r *ExtensionRunner) EmitBeforeAgentStart(
 				SystemPromptOptions: systemPromptOptions,
 			}
 			result, err := handler(event, extCtx)
+			var res *BeforeAgentStartEventResult
+			if err == nil {
+				res, err = handlerResult[BeforeAgentStartEventResult](result)
+			}
 			if err != nil {
-				r.EmitError(ExtensionError{
-					ExtensionPath: ext.Path,
-					Event:         "before_agent_start",
-					Error:         err.Error(),
-				})
+				r.EmitError(newExtensionError(ext.Path, "before_agent_start", err))
 				continue
 			}
-
-			if result != nil {
-				if resultMap, ok := result.(*BeforeAgentStartEventResult); ok {
-					if resultMap.Message != nil {
-						messages = append(messages, resultMap.Message)
-					}
-					if resultMap.SystemPrompt != nil {
-						currentSystemPrompt = *resultMap.SystemPrompt
-						systemPromptModified = true
-					}
-				}
+			if res == nil {
+				continue
+			}
+			if res.Message != nil {
+				messages = append(messages, res.Message)
+			}
+			if res.SystemPrompt != nil {
+				currentSystemPrompt = *res.SystemPrompt
+				systemPromptModified = true
 			}
 		}
 	}
 
-	if len(messages) > 0 || systemPromptModified {
-		return &BeforeAgentStartCombinedResult{
-			Messages:     messages,
-			SystemPrompt: &currentSystemPrompt,
-		}, nil
+	if len(messages) == 0 && !systemPromptModified {
+		return nil, nil
 	}
-
-	return nil, nil
+	combined := &BeforeAgentStartCombinedResult{Messages: messages}
+	if systemPromptModified {
+		combined.SystemPrompt = &currentSystemPrompt
+	}
+	return combined, nil
 }
 
 func (r *ExtensionRunner) EmitResourcesDiscover(ctx context.Context, cwd, reason string) *ResourcesDiscoverPaths {
@@ -811,17 +875,17 @@ func (r *ExtensionRunner) EmitResourcesDiscover(ctx context.Context, cwd, reason
 
 		for _, handler := range handlers {
 			event := &ResourcesDiscoverEvent{Type: "resources_discover", Cwd: cwd, Reason: reason}
-			handlerResult, err := handler(event, extCtx)
+			handlerReturn, err := handler(event, extCtx)
+			var discoverResult *ResourcesDiscoverResult
+			if err == nil {
+				discoverResult, err = handlerResult[ResourcesDiscoverResult](handlerReturn)
+			}
 			if err != nil {
-				r.EmitError(ExtensionError{
-					ExtensionPath: ext.Path,
-					Event:         "resources_discover",
-					Error:         err.Error(),
-				})
+				r.EmitError(newExtensionError(ext.Path, "resources_discover", err))
 				continue
 			}
 
-			if discoverResult, ok := handlerResult.(*ResourcesDiscoverResult); ok {
+			if discoverResult != nil {
 				for _, p := range discoverResult.SkillPaths {
 					result.SkillPaths = append(result.SkillPaths, PathWithExtension{Path: p, ExtensionPath: ext.Path})
 				}
@@ -854,26 +918,26 @@ func (r *ExtensionRunner) EmitInput(ctx context.Context, text string, images []a
 		}
 
 		for _, handler := range handlers {
-			event := &InputEvent{Type: "input", Text: currentText, Images: currentImages, Source: source}
+			event := &InputEvent{Type: "input", Text: currentText, Images: currentImages, Source: source, PiSource: source}
 			result, err := handler(event, extCtx)
+			var res *InputEventResult
+			if err == nil {
+				res, err = handlerResult[InputEventResult](result)
+			}
 			if err != nil {
-				r.EmitError(ExtensionError{
-					ExtensionPath: ext.Path,
-					Event:         "input",
-					Error:         err.Error(),
-				})
+				r.EmitError(newExtensionError(ext.Path, "input", err))
 				continue
 			}
-
-			if resultMap, ok := result.(*InputEventResult); ok {
-				if resultMap.Action == "handled" {
-					return resultMap
-				}
-				if resultMap.Action == "transform" {
-					currentText = resultMap.Text
-					if resultMap.Images != nil {
-						currentImages = resultMap.Images
-					}
+			if res == nil {
+				continue
+			}
+			if res.Action == "handled" {
+				return res
+			}
+			if res.Action == "transform" {
+				currentText = res.Text
+				if res.Images != nil {
+					currentImages = res.Images
 				}
 			}
 		}
@@ -890,7 +954,8 @@ func equalImages(a, b []any) bool {
 		return false
 	}
 	for i := range a {
-		if a[i] != b[i] {
+		// DeepEqual: an image may arrive as a map, which == panics on.
+		if !reflect.DeepEqual(a[i], b[i]) {
 			return false
 		}
 	}

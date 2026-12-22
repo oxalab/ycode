@@ -122,7 +122,6 @@ type AgentOptions struct {
 	TransformContext func(messages []AgentMessage, signal context.Context) ([]AgentMessage, error)
 	StreamFn         StreamFn
 	GetApiKey        func(provider string) (string, error)
-	OnPayload        func(payload []byte)
 	OnResponse       func(response *llm.StreamOptions)
 	BeforeToolCall   func(ctx BeforeToolCallContext, signal context.Context) (*BeforeToolCallResult, error)
 	AfterToolCall    func(ctx AfterToolCallContext, signal context.Context) (*AfterToolCallResult, error)
@@ -164,10 +163,10 @@ type Agent struct {
 	transformContext func(messages []AgentMessage, signal context.Context) ([]AgentMessage, error)
 	streamFn         StreamFn
 	getApiKey        func(provider string) (string, error)
-	onPayload        func(payload []byte)
 	onResponse       func(response *llm.StreamOptions)
 	beforeToolCall   func(ctx BeforeToolCallContext, signal context.Context) (*BeforeToolCallResult, error)
 	afterToolCall    func(ctx AfterToolCallContext, signal context.Context) (*AfterToolCallResult, error)
+	onMessageEnd     func(message AgentMessage, signal context.Context) AgentMessage
 
 	// Session config
 	sessionID       string
@@ -255,7 +254,6 @@ func NewAgent(options AgentOptions) *Agent {
 		transformContext: options.TransformContext,
 		streamFn:         options.StreamFn,
 		getApiKey:        options.GetApiKey,
-		onPayload:        options.OnPayload,
 		onResponse:       options.OnResponse,
 		beforeToolCall:   options.BeforeToolCall,
 		afterToolCall:    options.AfterToolCall,
@@ -407,6 +405,16 @@ func (a *Agent) SetAfterToolCall(fn func(ctx AfterToolCallContext, signal contex
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	a.afterToolCall = fn
+}
+
+// SetOnMessageEnd installs a hook that may replace each finished message before
+// its message_end event goes out (see AgentLoopConfig.OnMessageEnd). Pass nil to
+// disable. The reference lets a message_end listener mutate the message object
+// in place; Go messages are values, so the replacement is returned instead.
+func (a *Agent) SetOnMessageEnd(fn func(message AgentMessage, signal context.Context) AgentMessage) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.onMessageEnd = fn
 }
 
 // --- Queue Mode ---
@@ -592,10 +600,10 @@ func (a *Agent) createLoopConfig(skipInitialSteeringPoll bool) AgentLoopConfig {
 		ConvertToLlm:     a.convertToLlm,
 		TransformContext: a.transformContext,
 		GetApiKey:        a.getApiKey,
-		OnPayload:        a.onPayload,
 		OnResponse:       a.onResponse,
 		BeforeToolCall:   a.beforeToolCall,
 		AfterToolCall:    a.afterToolCall,
+		OnMessageEnd:     a.onMessageEnd,
 
 		GetSteeringMessages: func() ([]AgentMessage, error) {
 			if skipInitialSteeringPoll {

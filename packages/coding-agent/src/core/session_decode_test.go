@@ -152,7 +152,7 @@ func TestDecodeContentBlocks(t *testing.T) {
 		json.RawMessage(`{"type":"image","data":"Zm9v","mimeType":"image/png"}`),
 		json.RawMessage(`{"type":"something-future"}`),
 	}
-	blocks, err := decodeContentBlocks(raw)
+	blocks, err := decodeContentBlocks(raw, false)
 	if err != nil {
 		t.Fatalf("decodeContentBlocks: %v", err)
 	}

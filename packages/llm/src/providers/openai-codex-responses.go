@@ -799,5 +799,6 @@ func buildOpenAICodexResponsesSimpleOptions(model src.Model[src.Api], options *s
 		Context:         base.Context,
 		Transport:       base.Transport,
 		ReasoningEffort: reasoningEffort,
+		OnPayload:       adaptOnPayload(base.OnPayload),
 	}
 }
