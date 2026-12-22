@@ -47,7 +47,7 @@ func TestLoadPresetsProjectWinsOverUser(t *testing.T) {
 	if _, ok := all["only-user"]; !ok {
 		t.Error("user-only preset missing")
 	}
-	for _, id := range []string{PresetForge, PresetBare} {
+	for _, id := range []string{PresetForge, PresetBare, PresetWorkshop} {
 		if _, ok := all[id]; !ok {
 			t.Errorf("built-in %q missing", id)
 		}
@@ -253,5 +253,33 @@ func TestGetDefaultPreset(t *testing.T) {
 	}
 	if got := InMemorySettingsManager(Settings{}).GetDefaultPreset(); got != "" {
 		t.Errorf("unset GetDefaultPreset = %q, want empty", got)
+	}
+}
+
+func TestWorkshopPreset(t *testing.T) {
+	agentDir := t.TempDir()
+	writePresets(t, agentDir, `{"tools":{"base":"workshop","tools":["read"]},"workshop":{"tools":[]}}`)
+	all, warns := LoadPresets(agentDir, "")
+	if len(warns) != 1 || !strings.Contains(warns[0], "workshop") {
+		t.Errorf("redefining workshop: warnings = %v, want one about it", warns)
+	}
+
+	w, warn := ResolvePreset(PresetWorkshop, all)
+	if warn != "" {
+		t.Fatal(warn)
+	}
+	if w.Tools != nil || w.Skills != nil || w.Extensions != nil {
+		t.Errorf("workshop must keep forge's full toolbox: %+v", w)
+	}
+	if w.Prompt == nil || w.Prompt.Mode != PresetPromptAppend || !strings.Contains(w.Prompt.Text, "/reload") {
+		t.Errorf("workshop prompt = %+v, want the appended guide", w.Prompt)
+	}
+
+	custom, warn := ResolvePreset("tools", all)
+	if warn != "" {
+		t.Fatal(warn)
+	}
+	if got := list(custom.Tools); !reflect.DeepEqual(got, []string{"read"}) || custom.Prompt == nil || custom.Prompt.Text != w.Prompt.Text {
+		t.Errorf("custom preset on workshop = %+v", custom)
 	}
 }

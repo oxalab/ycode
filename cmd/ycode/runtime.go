@@ -35,6 +35,7 @@ import (
 	core "ycode/packages/coding-agent/src/core"
 	"ycode/packages/coding-agent/src/core/tui"
 	cli "ycode/packages/coding-agent/src/cli"
+	"ycode/packages/coding-agent/src/guides"
 	llm "ycode/packages/llm/src"
 )
 
@@ -219,6 +220,15 @@ func createRuntimeFactory(
 			})
 		}
 
+		// ycode's own guides, for the agent to read. Without them the prompt
+		// just doesn't mention them.
+		guidesDir, err := guides.Ensure(agentDir)
+		if err != nil {
+			services.Diagnostics = append(services.Diagnostics, core.AgentSessionRuntimeDiagnostic{
+				Type: core.DiagnosticWarning, Message: err.Error(),
+			})
+		}
+
 		// Collect diagnostics: services + settings + per-extension load errors.
 		diagnostics := append([]core.AgentSessionRuntimeDiagnostic(nil), services.Diagnostics...)
 		diagnostics = append(diagnostics, collectSettingsDiagnostics(services.SettingsManager, "runtime creation")...)
@@ -286,6 +296,7 @@ func createRuntimeFactory(
 			ScopedModels:      sessOpts.ScopedModels,
 			Tools:             sessOpts.Tools,
 			NoTools:           noToolsArg,
+			GuidesDir:         guidesDir,
 		})
 		if err != nil {
 			return nil, err

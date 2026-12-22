@@ -2,10 +2,11 @@ package ycode
 
 import (
 	"fmt"
-	"os"
 	"path/filepath"
 	"strings"
 	"time"
+
+	"ycode/packages/coding-agent/src/guides"
 )
 
 // ============================================================================
@@ -36,30 +37,30 @@ type BuildSystemPromptOptions struct {
 	ContextFiles []ContextFile
 	// Pre-loaded skills.
 	Skills []Skill
+	// Directory holding ycode's own guides (guides.Ensure). Empty: the prompt
+	// says nothing about ycode docs, rather than naming files that don't exist.
+	GuidesDir string
 }
 
 // ============================================================================
 // Path Helpers
 // ============================================================================
 
-/* getReadmePath: returns the path to the examples directory.
-TODO: Consider moving to configuration.go alongside GetDocsPath. */
-func getReadmePath() string {
-	exe, _ := filepath.Abs(os.Args[0])
-	if exe != "" {
-		return filepath.Join(filepath.Dir(exe), "README.md")
+// guidesSection points the model at the guides on disk. The paths come from the
+// guides package, so the prompt can't name a file that isn't shipped.
+func guidesSection(dir string) string {
+	if dir == "" {
+		return ""
 	}
-	return filepath.Join(GetAgentDir(), "README.md")
-}
+	at := func(name string) string { return filepath.ToSlash(filepath.Join(dir, name)) }
+	return fmt.Sprintf(`
 
-/* getExamplesPath: Returns the path to the examples directory.
-TODO: Consider moving to configuration.go alongside GetDocsPath. */
-func getExamplesPath() string {
-	exe, _ := filepath.Abs(os.Args[0])
-	if exe != "" {
-		return filepath.Join(filepath.Dir(exe), "examples")
-	}
-	return filepath.Join(GetAgentDir(), "examples")
+Ycode documentation (read only when the user asks about ycode itself, or about extending it with tools, commands, extensions or presets):
+- Extensions: %s
+- Presets: %s
+- Example extensions: %s
+- Read the relevant guide completely before implementing. ycode supports only part of pi's extension API, so don't rely on what you know about pi`,
+		at(guides.ExtensionsDoc), at(guides.PresetsDoc), at(guides.ExamplesDir))
 }
 
 // ============================================================================
@@ -117,11 +118,6 @@ func BuildSystemPrompt(options BuildSystemPromptOptions) string {
 	}
 
 	// ---- Default prompt path ----
-
-	// Get absolute paths to documentation and examples
-	readmePath := getReadmePath()
-	docsPath := GetDocsPath()
-	examplesPath := getExamplesPath()
 
 	// Build tools list based on selected tools.
 	// A tool appears in available tools only when the called provides a one-line snippet.
@@ -196,16 +192,8 @@ Available tools:
 In addition to the tools above, you may have access to other custom tools depending on the project.
 
 Guidelines:
-%s
-
-Ycode documentation (read only when the user asks about ycode itself, its SDK, extensions, themes, skills, or TUI):
-- Main documentation: %s
-- Additional docs: %s
-- Examples: %s (extensions, custom tools, SDK)
-- When asked about: extensions (docs/extensions.md, examples/extensions/), themes (docs/themes.md), skills (docs/skills.md), prompt templates (docs/prompt-templates.md), TUI components (docs/tui.md), keybindings (docs/keybindings.md), SDK integrations (docs/sdk.md), custom providers (docs/custom-provider.md), adding models (docs/models.md), pi packages (docs/packages.md)
-- When working on ycode topics, read the docs and examples, and follow .md cross-references before implementing
-- Always read ycode .md files completely and follow links to related docs (e.g., tui.md for TUI API details)`,
-		toolsList, guidelines, readmePath, docsPath, examplesPath)
+%s`,
+		toolsList, guidelines) + guidesSection(options.GuidesDir)
 
 	if appendSection != "" {
 		prompt += appendSection
@@ -251,8 +239,8 @@ func containsString(slice []string, s string) bool {
  1. FormatSkillForPrompt (singular) from skills.go:375 — note the Go version uses 
  singular "Skill" not "Skills". Make sure you match the exact function name.
 
- 2. getReadmePath / getExamplesPath — defined locally since they don't exist in 
- configuration.go yet. Marked with TODO to move there alongside GetDocsPath.
+ 2. guidesSection replaces the TS README/docs/examples paths: the Go binary ships no
+ package directory, so its own guides are embedded and written to disk instead.
 
  3. containsString helper — replaces TS Array.includes(). Since Go 1.21 has 
  slices.Contains, but for broader compatibility and to avoid an import, 

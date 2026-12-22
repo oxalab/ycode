@@ -814,6 +814,55 @@ writes back through `UpdateValue`, which also updates the filtered view.
 
 ---
 
+## P3 — Agent presets: `workshop`, shipped guides, `/reload` load errors — ✅ RESOLVED (2026-12-22)
+
+Story 3 of 5. `workshop` is `forge` plus the knowledge needed to extend ycode itself:
+describe a tool, command or preset, the agent writes it, you run `/reload`.
+
+**Behaviour**:
+- **`workshop` preset:** forge's tools, skills and extensions, with a short appended prompt.
+  Listed after `bare` everywhere (`BuiltinPresetIDs` is now the one source of that order),
+  and usable as a `base`.
+- **Shipped guides:** the new `guides` package embeds `extensions.md`, `presets.md` and four
+  example extensions, and writes them to `<agentDir>/guides/` at startup. Only files whose
+  content differs are rewritten, so local edits there don't survive.
+- **Default prompt, all presets that use it (forge included):** the documentation section
+  used to name `README.md`, `docs/` and `examples/` next to the executable, which never
+  existed. It now names the shipped guides. If they can't be written, startup shows a
+  warning and the section is left out.
+- **`/reload`** lists every extension that failed to load, with path and reason. It used to
+  print "Resources reloaded" regardless. Startup is still fatal on a broken extension;
+  `--no-extensions` is the way back in.
+- The pinned preset refers to the documentation section by name, so no machine path is
+  stored in the session header.
+
+**Tests**:
+- `guides/guides_test.go`: `Ensure` writes, repairs, leaves unchanged files alone; each
+  example runs in the real JS host; the method tables in `extensions.md` must equal the
+  live `pi` and `ctx.ui` objects, so adding or removing a method without documenting it fails.
+- `core/system_prompt_guides_test.go`, `core/presets_test.go`, `cmd/ycode/presets_test.go`,
+  `interactive/reload_test.go`, `interactive/presets_test.go`.
+- `e2e/workshop_test.go`: the real binary with `--preset workshop` and the examples as
+  project extensions; the gate blocks a real `rm -rf`, and `pi.sendMessage` reaches the
+  provider.
+- 12 mutants, all killed (the manager's Base row survived at first and got a test).
+
+**Residuals — extension host gaps found while writing the guide** (it documents them as limits):
+- An `async` tool `execute` returns `{}` to the model with no error, and an async throw is
+  swallowed. An async `tool_call` handler can't block. Most pi extensions are async.
+- Handler return values are ignored for `before_agent_start`, `context`, `input`,
+  `resources_discover`, `user_bash` and `before_provider_request`; the runner asserts Go
+  struct types that JS never produces. A `tool_result` return is mangled and loses `isError`.
+- By reading, not reproduced: a `message_end` replacement from JS would panic on
+  `replacement.(sdk.AgentMessage)`, and `pi.sendUserMessage` can deadlock because the turn
+  runs while the JS lock is held.
+- `session_shutdown` and `user_bash` never reach handlers; `session_before_tree` and
+  `session_tree` are never emitted; `registerShortcut` and `registerMessageRenderer` are
+  accepted but never used.
+- The login help still points to `providers.md` and `models.md`, which don't exist.
+
+---
+
 ## Working agreements (unchanged from the audit)
 
 One story per turn, triggered by the user; EnterPlanMode approval before code; read the TS

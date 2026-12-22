@@ -4,7 +4,8 @@ package ycode
 // system-prompt tweak, chosen once when a session starts and pinned (as a full
 // copy) in the session header for the rest of that session's life.
 //
-// Built-ins: forge (default — identical to having no preset) and bare.
+// Built-ins: forge (default — identical to having no preset), bare, and
+// workshop (forge plus a guide for extending ycode itself).
 // Custom presets live in <agentDir>/presets.json and <cwd>/.ycode/presets.json
 // (project wins), modelled on pi's examples/extensions/preset.ts.
 
@@ -21,10 +22,11 @@ import (
 )
 
 const (
-	PresetForge   = "forge"
-	PresetBare    = "bare"
-	DefaultPreset = PresetForge
-	PresetsFile   = "presets.json"
+	PresetForge    = "forge"
+	PresetBare     = "bare"
+	PresetWorkshop = "workshop"
+	DefaultPreset  = PresetForge
+	PresetsFile    = "presets.json"
 
 	PresetSourceBuiltin = "builtin"
 	PresetSourceUser    = "user"
@@ -58,6 +60,23 @@ type Preset struct {
 
 func strs(v ...string) *[]string { s := append([]string{}, v...); return &s }
 
+// workshopPrompt names the guides by their section in the base prompt rather
+// than by path: it is pinned in the session header, where a path would go stale.
+const workshopPrompt = `You are in the workshop: besides normal coding, you help the user extend ycode itself with tools, slash commands, event handlers and presets.
+
+When asked for one of these:
+- First read the guide listed under "Ycode documentation" and the closest example. Use only what the guide lists.
+- Write each extension as a single .ts file in .ycode/extensions/ under the current working directory. Use the ycode agent directory's extensions/ folder only if the user wants it in every project.
+- A tool's execute function must not be async.
+- Presets go in presets.json, as the presets guide describes. Keep the entries already there.
+- Never read or change auth.json or models.json in the ycode agent directory.
+- You can't reload ycode yourself. When an extension is ready, ask the user to run /reload and say how to try it. If /reload reports an error, fix the file. New or edited presets apply to new sessions only.`
+
+// BuiltinPresetIDs lists the built-ins in display and cycle order.
+func BuiltinPresetIDs() []string {
+	return []string{PresetForge, PresetBare, PresetWorkshop}
+}
+
 // BuiltinPresets returns fresh copies of the built-in presets.
 func BuiltinPresets() map[string]Preset {
 	return map[string]Preset{
@@ -77,6 +96,12 @@ func BuiltinPresets() map[string]Preset {
 				Mode: PresetPromptReplace,
 				Text: "You are a minimal coding assistant. Use bash and read; be brief.",
 			},
+		},
+		PresetWorkshop: {
+			ID:          PresetWorkshop,
+			Source:      PresetSourceBuiltin,
+			Description: "Full toolbox plus a guide for extending ycode",
+			Prompt:      &PresetPrompt{Mode: PresetPromptAppend, Text: workshopPrompt},
 		},
 	}
 }
@@ -369,11 +394,11 @@ func DeletePreset(path, id string) error {
 	return writePresetFile(path, m)
 }
 
-// SortedPresetIDs lists ids with built-ins first (forge, bare), then customs
+// SortedPresetIDs lists ids with built-ins first (BuiltinPresetIDs), then customs
 // alphabetically — the order the toggle cycles through.
 func SortedPresetIDs(all map[string]Preset) []string {
 	ids := []string{}
-	for _, b := range []string{PresetForge, PresetBare} {
+	for _, b := range BuiltinPresetIDs() {
 		if _, ok := all[b]; ok {
 			ids = append(ids, b)
 		}

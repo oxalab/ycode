@@ -51,6 +51,8 @@ type CreateAgentSessionOptions struct {
 	SettingsManager *SettingsManager
 	// Session start event metadata for extension runtime startup.
 	SessionStartEvent *extensions.SessionStartEvent
+	// Directory of ycode's own guides (guides.Ensure). Empty: not mentioned.
+	GuidesDir string
 }
 
 // CreateAgentSessionResult is returned by CreateAgentSession.
@@ -474,6 +476,7 @@ func CreateAgentSession(options CreateAgentSessionOptions) (*CreateAgentSessionR
 		AllowedToolNames:     allowedToolNames,
 		ExtensionRunnerRef:   extensionRunnerRef,
 		SessionStartEvent:    options.SessionStartEvent,
+		GuidesDir:            options.GuidesDir,
 	})
 
 	extensionsResult := resourceLoader.GetExtensions()
