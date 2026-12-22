@@ -785,5 +785,6 @@ func buildOpenAIResponsesSimpleOptions(options *src.SimpleStreamOptions) *OpenAI
 		Temperature:     options.Temperature,
 		ReasoningEffort: &reasoningEffort,
 		Headers:         options.Headers,
+		OnPayload:       adaptOnPayload(options.OnPayload),
 	}
 }

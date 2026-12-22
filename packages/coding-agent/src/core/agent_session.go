@@ -2,7 +2,6 @@ package ycode
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"sync"
 
@@ -253,9 +252,9 @@ func (s *AgentSession) handleAgentEvent(event sdk.AgentEvent, ctx context.Contex
 	s.createRetryPromiseForAgentEnd(event)
 
 	// Queue serialized processing
-	s.agentEventQueue <- func() {
+	s.enqueueEvent(func() {
 		s.processAgentEvent(event)
-	}
+	})
 	return nil
 }
 
@@ -364,13 +363,16 @@ func (s *AgentSession) resolveRetry() {
 // (reference agent-session.ts:378-428) to the extension runner's
 // EmitToolCall/EmitToolResult pipeline. Extensions that register `tool_call`
 // handlers can observe or block tool calls; `tool_result` handlers can observe
-// or modify tool results.
+// or modify tool results. OnMessageEnd lets `message_end` handlers replace a
+// finished message.
 //
 // The closures capture `s` and dereference s.extensionRunner at call time so
 // extensions loaded after session construction are picked up. If no runner is
 // configured, or no handlers are registered for the event, the hooks are
 // no-ops (return nil → agent loop proceeds normally).
 func (s *AgentSession) installAgentToolHooks() {
+	s.Agent.SetOnMessageEnd(s.replaceFinishedMessage)
+
 	s.Agent.SetBeforeToolCall(func(ctx sdk.BeforeToolCallContext, signal context.Context) (*sdk.BeforeToolCallResult, error) {
 		runner := s.extensionRunner
 		if runner == nil || !runner.HasHandlers("tool_call") {
@@ -405,8 +407,13 @@ func (s *AgentSession) installAgentToolHooks() {
 			ToolCallID: ctx.ToolCall.ID,
 			ToolName:   ctx.ToolCall.Name,
 			Args:       ctx.Args,
+			Content:    make([]any, len(ctx.Result.Content)),
+			Details:    ctx.Result.Details,
 			Result:     ctx.Result.Details,
 			IsError:    ctx.IsError,
+		}
+		for i, block := range ctx.Result.Content {
+			event.Content[i] = block
 		}
 		result, err := runner.EmitToolResult(signal, event)
 		if err != nil {
@@ -419,34 +426,8 @@ func (s *AgentSession) installAgentToolHooks() {
 			Details: result.Details,
 			IsError: result.IsError,
 		}
-		// Convert the []any Content back into []llm.ContentBlock. Fall back to
-		// JSON-stringifying anything we can't map directly so the agent always
-		// sees something when an extension reports a modified content value.
-		if len(result.Content) > 0 {
-			blocks := make([]llm.ContentBlock, 0, len(result.Content))
-			for _, item := range result.Content {
-				if cb, ok := item.(llm.ContentBlock); ok {
-					blocks = append(blocks, cb)
-					continue
-				}
-				if str, ok := item.(string); ok {
-					blocks = append(blocks, llm.TextContent{Type: "text", Text: str})
-					continue
-				}
-				if m, ok := item.(map[string]any); ok {
-					if t, _ := m["type"].(string); t == "text" {
-						if txt, _ := m["text"].(string); txt != "" {
-							blocks = append(blocks, llm.TextContent{Type: "text", Text: txt})
-							continue
-						}
-					}
-				}
-				// Last-resort: JSON-encode so the model still sees the value.
-				if encoded, err := json.Marshal(item); err == nil {
-					blocks = append(blocks, llm.TextContent{Type: "text", Text: string(encoded)})
-				}
-			}
-			out.Content = blocks
+		if result.Content != nil { // empty means the handler emptied it
+			out.Content = contentFromExtension(result.Content)
 		}
 		return out, nil
 	})
@@ -473,6 +454,11 @@ func (s *AgentSession) reconnectToAgent() {
 func (s *AgentSession) Dispose() {
 	if s.extensionRunner != nil {
 		s.extensionRunner.Invalidate("session disposed")
+	}
+	// The runtime itself stays open: a command that replaced the session may
+	// still be running in it.
+	if jr := s.extensionJSRuntime(); jr != nil {
+		jr.StopIntervals()
 	}
 	s.disconnectFromAgent()
 	s.eventListeners = nil

@@ -119,6 +119,11 @@ type JSRuntime struct {
 	pendingOAuthCalls   map[int64]*pendingOAuthCall
 	pendingOAuthCallsMu sync.Mutex
 	nextOAuthCallID     int64
+
+	// async holds the calls whose promises are still pending and the timers
+	// (js_async.go).
+	async jsAsyncState
+	sends jsSends
 }
 
 // jsActionRequest is one deferred ctx-action invocation enqueued by the JS
@@ -144,6 +149,7 @@ func (j *JSRuntime) safeCall(fn func() error) (err error) {
 	defer func() {
 		if r := recover(); r != nil {
 			j.poisoned = true
+			j.failPendingCalls(errPoisonedRuntime)
 			err = fmt.Errorf("qjs panic (runtime poisoned): %v", r)
 		}
 	}()
@@ -183,7 +189,8 @@ func NewJSRuntime() (*JSRuntime, error) {
 // corrupts the handle table). Just reap the runtime. Recover defensively in
 // case Close trips on a poisoned runtime.
 func (j *JSRuntime) Close() {
-	j.closeOnce.Do(func() { close(j.quit) })      // stop the action dispatcher
+	j.closeOnce.Do(func() { close(j.quit) }) // stop the action dispatcher, release awaitCall
+	j.stopTimers(false)
 	j.abortPendingOAuthCalls("JS runtime closed") // F3: no caller blocks forever on a dead runtime
 	j.mu.Lock()
 	defer j.mu.Unlock()
@@ -580,7 +587,7 @@ func (j *JSRuntime) installMinimalShims() error {
 	if err != nil {
 		return err
 	}
-	return err
+	return j.installAsyncShims()
 }
 
 // jsLogger is the optional Go-side sink for console.* output from extensions.
@@ -692,53 +699,30 @@ func (j *JSRuntime) EvalModule(absPath string, js []byte) (factoryHandle int64, 
 }
 
 // InvokeFactory calls the pinned factory function, passing it a JS `pi` object
-// (built by js_api.go). The factory is invoked via __piFire.
+// (built by js_api.go). An async factory is awaited, so everything it registers
+// is in place when this returns.
 func (j *JSRuntime) InvokeFactory(factoryHandle int64, piValue *qjs.Value) error {
 	j.mu.Lock()
-	defer j.mu.Unlock()
 	if j.rt == nil {
-		return fmt.Errorf("JSRuntime closed")
+		j.mu.Unlock()
+		return errJSRuntimeClosed
 	}
 	if j.poisoned {
+		j.mu.Unlock()
 		return errPoisonedRuntime
 	}
-	// Stash pi on global, then call the factory directly via the holder:
-	//   __piHolder[handle](__pi)
-	// We do NOT use __piFire here because __piFire's signature is (id, argsArray)
-	// for handler dispatch; the factory takes one positional arg (the pi object),
-	// so a direct holder lookup + call is the correct shape.
-	var v *qjs.Value
-	var evalErr error
-	if err := j.safeCall(func() error {
-		g := j.ctx.Global()
-		setPropertyNoLeak(g, "__pi", piValue)
-		v, evalErr = j.ctx.Eval("firefactory.js",
-			qjs.Code(fmt.Sprintf("__piHolder[%d](__pi)", factoryHandle)),
-			qjs.TypeGlobal())
+	g := j.ctx.Global()
+	setPropertyNoLeak(g, "__pi", piValue) // consumes piValue's ref
+	call, _, err := j.startCall(factoryHandle, `[globalThis.__pi]`)
+	if !j.poisoned {
 		setPropertyNoLeak(g, "__pi", j.ctx.NewUndefined())
-		return evalErr
-	}); err != nil {
-		return fmt.Errorf("invoke factory: %w", err)
 	}
-	if v != nil {
-		var msg string
-		var isError bool
-		if err := j.safeCall(func() error {
-			isError = v.IsError()
-			if isError {
-				msg = v.String()
-			}
-			v.Free()
-			return nil
-		}); err != nil {
-			return fmt.Errorf("invoke factory: %w", err)
-		}
-		if isError {
-			if msg == "" {
-				msg = "factory threw"
-			}
-			return fmt.Errorf("%s", msg)
-		}
+	j.mu.Unlock()
+	if call != nil {
+		_, err = j.awaitCall(context.Background(), call)
+	}
+	if err != nil {
+		return fmt.Errorf("invoke factory: %w", err)
 	}
 	return nil
 }
@@ -768,10 +752,12 @@ func (j *JSRuntime) stringifyValue(v *qjs.Value) (string, error) {
 	return res.String(), nil
 }
 
-// fireJSON invokes a pinned callable, passing the args as a JSON array which
-// the JS side spreads into positional arguments. Returns the raw JS return as
-// Go any (via JSON round-trip), or nil if the callable returned undefined.
-// Caller holds j.mu.
+// fireJSON invokes a pinned SYNCHRONOUS callable, passing the args as a JSON
+// array which the JS side spreads into positional arguments. Returns the raw JS
+// return as Go any (via JSON round-trip), or nil if the callable returned
+// undefined. A promise is not awaited (it would stringify to {}): callables
+// that may be async go through startCall/awaitCall (js_async.go). Caller holds
+// j.mu.
 func (j *JSRuntime) fireJSON(handle int64, argsJSON string) (any, error) {
 	if j.poisoned {
 		return nil, errPoisonedRuntime
@@ -835,19 +821,21 @@ func (j *JSRuntime) fireJSON(handle int64, argsJSON string) (any, error) {
 // a result object (e.g. `{block: true}` for tool_call) or void/undefined.
 // The return is marshaled to `any` via JSON.
 func (j *JSRuntime) CallHandler(handlerHandle int64, eventObj, ctxObj any) (any, error) {
-	j.mu.Lock()
-	defer j.mu.Unlock()
-	if j.rt == nil {
-		return nil, fmt.Errorf("JSRuntime closed")
-	}
-	if j.poisoned {
-		return nil, errPoisonedRuntime
-	}
-	args, err := json.Marshal([]any{eventObj, ctxObj})
+	args, err := json.Marshal([]any{jsEvent(eventObj), ctxObj})
 	if err != nil {
 		return nil, fmt.Errorf("marshal handler args: %w", err)
 	}
-	return j.fireJSON(handlerHandle, string(args))
+	j.mu.Lock()
+	if j.rt == nil {
+		j.mu.Unlock()
+		return nil, errJSRuntimeClosed
+	}
+	call, out, err := j.startCall(handlerHandle, string(args))
+	j.mu.Unlock()
+	if call != nil {
+		return j.awaitCall(context.Background(), call)
+	}
+	return out, err
 }
 
 // CallHandlerWithJSCtx is like CallHandler but takes a pre-built JS *qjs.Value
@@ -860,35 +848,55 @@ func (j *JSRuntime) CallHandler(handlerHandle int64, eventObj, ctxObj any) (any,
 // double-free that corrupts the WASM heap (verified: it OOBs the next
 // allocation). The caller must NOT SafeFree ctxValue after handing it here.
 //
-// Caller holds nothing — this method locks j.mu.
-func (j *JSRuntime) CallHandlerWithJSCtx(handlerHandle int64, eventObj any, ctxValue *qjs.Value) (any, error) {
-	j.mu.Lock()
-	defer j.mu.Unlock()
-	if j.rt == nil || j.poisoned {
-		// Pre-consume failure: we still own the ref.
-		if ctxValue != nil {
-			j.safeCall(func() error { ctxValue.Free(); return nil })
-		}
-		if j.rt == nil {
-			return nil, fmt.Errorf("JSRuntime closed")
-		}
-		return nil, errPoisonedRuntime
-	}
-	// Stash ctx on global, build a fire expression that references it via
-	// globalThis.__jscall_ctx (NOT a bare identifier — qjs doesn't reliably
-	// resolve bare identifiers set via SetPropertyStr as globals in all
-	// eval scopes; globalThis.X always works).
-	g := j.ctx.Global()
-	setPropertyNoLeak(g, "__jscall_ctx", ctxValue) // consumes ctxValue's ref
-	eventJSON, err := json.Marshal(eventObj)
+// A returned promise is awaited until it settles, ctx is cancelled or the
+// runtime closes. Caller holds nothing — this method locks j.mu, and releases
+// it while it waits.
+func (j *JSRuntime) CallHandlerWithJSCtx(ctx context.Context, handlerHandle int64, eventObj any, ctxValue *qjs.Value) (any, error) {
+	eventJSON, err := json.Marshal(jsEvent(eventObj))
 	if err != nil {
-		setPropertyNoLeak(g, "__jscall_ctx", j.ctx.NewUndefined())
+		j.SafeFree(ctxValue)
 		return nil, fmt.Errorf("marshal event: %w", err)
 	}
-	argsJSON := fmt.Sprintf(`[%s, globalThis.__jscall_ctx]`, string(eventJSON))
-	out, err := j.fireJSON(handlerHandle, argsJSON)
-	setPropertyNoLeak(g, "__jscall_ctx", j.ctx.NewUndefined()) // releases the ctx ref the property held
+	call, out, err := j.startWithJSCtx(handlerHandle, fmt.Sprintf(`[%s, globalThis.__jscall_ctx]`, eventJSON), ctxValue, nil, nil)
+	if call != nil {
+		return j.awaitCall(ctx, call)
+	}
 	return out, err
+}
+
+// startWithJSCtx starts a callable whose argument expression refers to live JS
+// values: ctxValue as globalThis.__jscall_ctx and, when non-nil, signalValue as
+// globalThis.__jscall_signal (NOT bare identifiers — qjs doesn't reliably
+// resolve those when they were set via SetPropertyStr; globalThis.X always
+// works). Consumes both references. onStarted, when set, runs with j.mu still
+// held for a call that is left pending. Locks j.mu.
+func (j *JSRuntime) startWithJSCtx(handle int64, argsExpr string, ctxValue, signalValue *qjs.Value, onStarted func(*jsCall)) (*jsCall, any, error) {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	if j.rt == nil {
+		return nil, nil, errJSRuntimeClosed // Close reaped the values
+	}
+	if j.poisoned {
+		return nil, nil, errPoisonedRuntime
+	}
+	g := j.ctx.Global()
+	setPropertyNoLeak(g, "__jscall_ctx", ctxValue)
+	if signalValue != nil {
+		setPropertyNoLeak(g, "__jscall_signal", signalValue)
+	}
+	call, out, err := j.startCall(handle, argsExpr)
+	if j.poisoned {
+		return nil, nil, err
+	}
+	// Release the references the properties held; the callable has its own.
+	setPropertyNoLeak(g, "__jscall_ctx", j.ctx.NewUndefined())
+	if signalValue != nil {
+		setPropertyNoLeak(g, "__jscall_signal", j.ctx.NewUndefined())
+	}
+	if call != nil && onStarted != nil {
+		onStarted(call)
+	}
+	return call, out, err
 }
 
 // SetToolCtxProvider wires the late-bound runner-ctx provider used by the JS
@@ -940,10 +948,8 @@ func (j *JSRuntime) ctxProviderChain() map[string]any {
 // deferred action (ctx.newSession() & friends) via the __piMakeAction factory.
 // The returned value holds one reference — the caller consumes it via
 // SetPropertyStr (the story-42 ownership contract) and must NOT free it.
-// Locks j.mu internally; BuildJSContext's call sites do not hold it.
+// Caller holds j.mu (BuildJSContext takes it).
 func (j *JSRuntime) actionShim(name string) *qjs.Value {
-	j.mu.Lock()
-	defer j.mu.Unlock()
 	if j.rt == nil || j.poisoned {
 		return nil
 	}
@@ -1260,15 +1266,12 @@ func (j *JSRuntime) runnerCtxMap() (runnerCtx map[string]any) {
 // takes the value's reference — freeing it afterward is a double-free that
 // corrupts the WASM heap). On a dead/poisoned runtime the values are left to
 // Close's reap.
-func (j *JSRuntime) CallToolExecuteWithJSCtx(executeHandle int64, toolCallID string, params, signalObj any, ctxValue *qjs.Value) (any, error) {
-	j.mu.Lock()
-	defer j.mu.Unlock()
-	if j.rt == nil {
-		return nil, fmt.Errorf("JSRuntime closed")
-	}
-	if j.poisoned {
-		return nil, errPoisonedRuntime
-	}
+//
+// A returned promise is awaited until it settles or ctx (the run's) is
+// cancelled, with j.mu released meanwhile. On cancellation the call returns
+// ctx's error at once; the tool's own abort listeners still fire, and whatever
+// it settles to afterwards is dropped.
+func (j *JSRuntime) CallToolExecuteWithJSCtx(ctx context.Context, executeHandle int64, toolCallID string, params, signalObj any, ctxValue *qjs.Value) (any, error) {
 	// Flat 5-element args array: the head pieces marshal individually and the
 	// live values (ctx, signal facade) ride as globalThis references (NOT
 	// nested — a marshaled []any{toolCallID, params, signal, nil} would arrive
@@ -1280,7 +1283,7 @@ func (j *JSRuntime) CallToolExecuteWithJSCtx(executeHandle int64, toolCallID str
 	signalJSON := "null"
 	var errSignal error
 	if isValue {
-		signalJSON = "globalThis.__jscall_signal" // inline reference; stashed below
+		signalJSON = "globalThis.__jscall_signal" // inline reference; stashed by startWithJSCtx
 	} else {
 		var sb []byte
 		sb, errSignal = json.Marshal(signalObj)
@@ -1289,19 +1292,14 @@ func (j *JSRuntime) CallToolExecuteWithJSCtx(executeHandle int64, toolCallID str
 		}
 	}
 	if errID != nil || errParams != nil || errSignal != nil {
-		j.safeCall(func() error { ctxValue.Free(); return nil })
+		j.SafeFree(ctxValue)
+		j.SafeFree(signalValue)
 		return nil, fmt.Errorf("marshal tool args: %v/%v/%v", errID, errParams, errSignal)
 	}
-	g := j.ctx.Global()
-	setPropertyNoLeak(g, "__jscall_ctx", ctxValue) // consumes ctxValue's ref
-	if isValue {
-		setPropertyNoLeak(g, "__jscall_signal", signalValue) // consumes the facade's ref
-	}
 	argsJSON := fmt.Sprintf(`[%s, %s, %s, null, globalThis.__jscall_ctx]`, idJSON, paramsJSON, signalJSON)
-	out, err := j.fireJSON(executeHandle, argsJSON)
-	setPropertyNoLeak(g, "__jscall_ctx", j.ctx.NewUndefined()) // releases the ctx ref the property held
-	if isValue {
-		setPropertyNoLeak(g, "__jscall_signal", j.ctx.NewUndefined()) // releases the facade ref the property held
+	call, out, err := j.startWithJSCtx(executeHandle, argsJSON, ctxValue, signalValue, nil)
+	if call != nil {
+		return j.awaitCall(ctx, call)
 	}
 	return out, err
 }
@@ -1310,21 +1308,15 @@ func (j *JSRuntime) CallToolExecuteWithJSCtx(executeHandle int64, toolCallID str
 // (args, ctx) with the ctx as a pre-built JS value (TS command handlers get
 // the ExtensionCommandContext shape).
 //
+// An async handler is NOT awaited past its first real wait: `await
+// ctx.waitForIdle()` or `await ctx.newSession()` would hold up the prompt that
+// ran the command, or outlive this session. onLate (may be nil) receives the
+// error if such a handler rejects after this method has returned.
+//
 // OWNERSHIP: CONSUMES ctxValue (see CallToolExecuteWithJSCtx).
-func (j *JSRuntime) CallCommandHandlerWithJSCtx(handlerHandle int64, args string, ctxValue *qjs.Value) error {
-	j.mu.Lock()
-	defer j.mu.Unlock()
-	if j.rt == nil {
-		return fmt.Errorf("JSRuntime closed")
-	}
-	if j.poisoned {
-		return errPoisonedRuntime
-	}
-	g := j.ctx.Global()
-	setPropertyNoLeak(g, "__jscall_ctx", ctxValue) // consumes ctxValue's ref
+func (j *JSRuntime) CallCommandHandlerWithJSCtx(handlerHandle int64, args string, ctxValue *qjs.Value, onLate func(error)) error {
 	jsArgs := fmt.Sprintf(`[%s, globalThis.__jscall_ctx]`, mustJSONString(args))
-	_, err := j.fireJSON(handlerHandle, jsArgs)
-	setPropertyNoLeak(g, "__jscall_ctx", j.ctx.NewUndefined()) // releases the ctx ref the property held
+	_, _, err := j.startWithJSCtx(handlerHandle, jsArgs, ctxValue, nil, func(call *jsCall) { j.detachCall(call, onLate) })
 	return err
 }
 
@@ -1342,22 +1334,11 @@ func mustJSONString(v string) string {
 // CallShortcutHandler invokes a pinned JS shortcut handler with (ctx) — the
 // single ExtensionContext argument of the reference signature (types.ts:1146:
 // "handler: (ctx: ExtensionContext) => ..."; the old Go bridge passed a
-// {"cwd"} event and a null ctx).
+// {"cwd"} event and a null ctx). Async handlers behave as for commands.
 //
 // OWNERSHIP: CONSUMES ctxValue (see CallToolExecuteWithJSCtx).
-func (j *JSRuntime) CallShortcutHandler(handlerHandle int64, ctxValue *qjs.Value) error {
-	j.mu.Lock()
-	defer j.mu.Unlock()
-	if j.rt == nil {
-		return fmt.Errorf("JSRuntime closed")
-	}
-	if j.poisoned {
-		return errPoisonedRuntime
-	}
-	g := j.ctx.Global()
-	setPropertyNoLeak(g, "__jscall_ctx", ctxValue) // consumes ctxValue's ref
-	_, err := j.fireJSON(handlerHandle, `[globalThis.__jscall_ctx]`)
-	setPropertyNoLeak(g, "__jscall_ctx", j.ctx.NewUndefined()) // releases the ctx ref the property held
+func (j *JSRuntime) CallShortcutHandler(handlerHandle int64, ctxValue *qjs.Value, onLate func(error)) error {
+	_, _, err := j.startWithJSCtx(handlerHandle, `[globalThis.__jscall_ctx]`, ctxValue, nil, func(call *jsCall) { j.detachCall(call, onLate) })
 	return err
 }
 

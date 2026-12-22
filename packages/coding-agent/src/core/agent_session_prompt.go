@@ -217,20 +217,23 @@ func (s *AgentSession) Prompt(text string, opts *PromptOptions) error {
 			s.baseSystemPrompt,
 			s.baseSystemPromptOptions,
 		)
+		// An override lasts one turn: go back to the base prompt when no
+		// handler changes it this time.
+		systemPrompt := s.baseSystemPrompt
 		if result != nil {
-			if result.Messages != nil {
-				for _, msg := range result.Messages {
-					if m, ok := msg.(sdk.AgentMessage); ok {
-						messages = append(messages, m)
-					}
+			for _, msg := range result.Messages {
+				m, err := customMessageFromExtension(msg)
+				if err != nil {
+					reportExtensionError(s.extensionRunner, "before_agent_start", err)
+					continue
 				}
+				messages = append(messages, m)
 			}
 			if result.SystemPrompt != nil {
-				s.Agent.SetSystemPrompt(*result.SystemPrompt)
-			} else {
-				s.Agent.SetSystemPrompt(s.baseSystemPrompt)
+				systemPrompt = *result.SystemPrompt
 			}
 		}
+		s.Agent.SetSystemPrompt(systemPrompt)
 	}
 
 	if opts.PreflightResult != nil {

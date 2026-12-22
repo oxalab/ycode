@@ -84,9 +84,11 @@ func RunAgentLoop(
 	currentContext.Messages = append(currentContext.Messages, prompts...)
 	emit(NewAgentStartEvent())
 	emit(NewTurnStartEvent())
-	for _, prompt := range prompts {
+	for i, prompt := range prompts {
 		emit(NewMessageStartEvent(prompt))
-		emit(NewMessageEndEvent(prompt))
+		prompt = endMessage(prompt, config, signal, emit)
+		newMessages[i] = prompt
+		currentContext.Messages[len(context.Messages)+i] = prompt
 	}
 	if err := runLoop(&currentContext, &newMessages, config, signal, emit, streamFn); err != nil {
 		return nil, err
@@ -159,7 +161,7 @@ func runLoop(
 			if len(pendingMessages) > 0 {
 				for _, message := range pendingMessages {
 					emit(NewMessageStartEvent(message))
-					emit(NewMessageEndEvent(message))
+					message = endMessage(message, config, signal, emit)
 					currentContext.Messages = append(currentContext.Messages, message)
 				}
 				pendingMessages = []AgentMessage{}
@@ -325,14 +327,10 @@ func streamAssistantResponse(
 			} else if event.Error != nil {
 				finalMessage = *event.Error
 			}
-			if addedPartial {
-				context.Messages[len(context.Messages)-1] = finalMessage
-			} else {
-				context.Messages = append(context.Messages, finalMessage)
+			if !addedPartial {
 				emit(NewMessageStartEvent(finalMessage))
 			}
-			emit(NewMessageEndEvent(finalMessage))
-			return finalMessage, nil
+			return endMessage(finalMessage, config, signal, emit), nil
 		}
 	}
 	return llm.AssistantMessage{}, fmt.Errorf("stream ended without done.error/event")
@@ -408,9 +406,8 @@ func executeToolCallsSequential(
 		// Execute concurrently
 		emitToolExecutionEnd(finalized, emit)
 		toolResultMessage := createToolResultMessage(finalized)
-		emitToolResultMessage(toolResultMessage, emit)
 		finalizedCalls = append(finalizedCalls, finalized)
-		messages = append(messages, toolResultMessage)
+		messages = append(messages, emitToolResultMessage(toolResultMessage, config, signal, emit))
 	}
 	return ExecutedToolCallBatch{
 		Messages:  messages,
@@ -464,8 +461,7 @@ func executeToolCallsParallel(
 		result := <-future
 		finalizedCalls = append(finalizedCalls, result.value)
 		toolResultMessage := createToolResultMessage(result.value)
-		emitToolResultMessage(toolResultMessage, emit)
-		messages = append(messages, toolResultMessage)
+		messages = append(messages, emitToolResultMessage(toolResultMessage, config, signal, emit))
 	}
 	return ExecutedToolCallBatch{
 		Messages:  messages,
@@ -720,9 +716,21 @@ func emitToolExecutionEnd(finalized finalizedToolCallOutcome, emit func(AgentEve
 	emit(NewToolExecutionEndEvent(finalized.ToolCall.ID, finalized.ToolCall.Name, finalized.Result.Content, finalized.Result.Details, finalized.IsError))
 }
 
-func emitToolResultMessage(toolResultMessage llm.ToolResultMessage[any], emit func(AgentEvent) error) {
-	emit(NewMessageStartEvent(toolResultMessage))
-	emit(NewMessageEndEvent(toolResultMessage))
+func emitToolResultMessage(message llm.ToolResultMessage[any], config AgentLoopConfig, signal context.Context, emit func(AgentEvent) error) llm.ToolResultMessage[any] {
+	emit(NewMessageStartEvent(message))
+	return endMessage(message, config, signal, emit)
+}
+
+// endMessage emits message_end for a finished message, after OnMessageEnd has
+// had the chance to replace it, and returns the message to keep.
+func endMessage[M AgentMessage](message M, config AgentLoopConfig, signal context.Context, emit func(AgentEvent) error) M {
+	if config.OnMessageEnd != nil {
+		if replaced, ok := config.OnMessageEnd(message, signal).(M); ok {
+			message = replaced
+		}
+	}
+	emit(NewMessageEndEvent(message))
+	return message
 }
 
 // Helper functions

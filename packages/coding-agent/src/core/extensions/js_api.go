@@ -23,6 +23,7 @@ package extensions
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 
 	"github.com/fastschema/qjs"
@@ -47,7 +48,14 @@ func BuildJSAPI(jrt *JSRuntime, extension *Extension, runtime *ExtensionRuntime,
 	api := createExtensionAPI(extension, runtime, cwd, eventBus)
 	jsAPI := &jsExtensionAPI{api: api, jrt: jrt, cwd: cwd}
 
-	ctx := jrt.Context()
+	// Held for the whole build: an extension loaded earlier may already have a
+	// timer running on this runtime.
+	jrt.mu.Lock()
+	defer jrt.mu.Unlock()
+	if jrt.rt == nil {
+		return nil, errJSRuntimeClosed
+	}
+	ctx := jrt.ctx
 	pi := ctx.NewObject()
 
 	// --- Registration methods ---
@@ -85,7 +93,7 @@ func BuildJSAPI(jrt *JSRuntime, extension *Extension, runtime *ExtensionRuntime,
 			if err != nil {
 				return nil, fmt.Errorf("build js ctx: %w", err)
 			}
-			return jrt.CallHandlerWithJSCtx(handle, event, jsCtx)
+			return jrt.CallHandlerWithJSCtx(handlerWaitCtx(runnerCtx), handle, event, jsCtx)
 		})
 		return ctx.NewUndefined(), nil
 	})
@@ -139,7 +147,9 @@ func BuildJSAPI(jrt *JSRuntime, extension *Extension, runtime *ExtensionRuntime,
 				if err != nil {
 					return fmt.Errorf("build command ctx: %w", err)
 				}
-				return jrt.CallCommandHandlerWithJSCtx(hh, argsStr, jsCtx)
+				return jrt.CallCommandHandlerWithJSCtx(hh, argsStr, jsCtx, func(err error) {
+					jrt.reportError("command:"+name, "command", err)
+				})
 			}
 		}
 		handlerProp.Free()
@@ -186,7 +196,9 @@ func BuildJSAPI(jrt *JSRuntime, extension *Extension, runtime *ExtensionRuntime,
 				if err != nil {
 					return fmt.Errorf("build shortcut ctx: %w", err)
 				}
-				return jrt.CallShortcutHandler(hh, jsCtx)
+				return jrt.CallShortcutHandler(hh, jsCtx, func(err error) {
+					jrt.reportError("shortcut:"+shortcut, "shortcut", err)
+				})
 			}
 		}
 		handlerProp.Free()
@@ -333,9 +345,9 @@ func BuildJSAPI(jrt *JSRuntime, extension *Extension, runtime *ExtensionRuntime,
 		text := args[0].String()
 		var images []any
 		if len(args) > 1 && args[1].IsObject() {
-			images = jrt.jsValueToGo(args[1]).([]any)
+			images, _ = jrt.jsValueToGo(args[1]).([]any)
 		}
-		_ = api.SendUserMessage(text, images)
+		jrt.sendInBackground(func() error { return api.SendUserMessage(text, images) })
 		return ctx.NewUndefined(), nil
 	})
 	if err := setMethod(ctx, pi, "sendUserMessage", "__pi_sendUserMessage"); err != nil {
@@ -452,6 +464,17 @@ func BuildJSAPI(jrt *JSRuntime, extension *Extension, runtime *ExtensionRuntime,
 	return jsAPI, nil
 }
 
+// handlerWaitCtx is what ends the wait for an async event handler: the abort
+// signal of the run it was fired in. A handler that starts when the run is
+// already aborted (agent_end after Ctrl+C) gets no such bound, or its async
+// part could never finish.
+func handlerWaitCtx(runnerCtx map[string]any) context.Context {
+	if sig, ok := runnerCtx["signal"].(context.Context); ok && sig != nil && sig.Err() == nil {
+		return sig
+	}
+	return context.Background()
+}
+
 // PIValue returns the JS `pi` object to pass to the extension factory. The
 // caller invokes jrt.InvokeFactory(factoryHandle, jsAPI.PIValue()).
 func (j *jsExtensionAPI) PIValue() *qjs.Value { return j.pi }
@@ -565,7 +588,11 @@ func jsToolDefToGo(v *qjs.Value, jrt *JSRuntime) (*ToolDefinition, error) {
 				aborted := ctx != nil && ctx.Err() != nil
 				signalArg = map[string]any{"aborted": aborted}
 			}
-			return jrt.CallToolExecuteWithJSCtx(exHandle, ToolCallIDFromContext(ctx), params, signalArg, jsCtx)
+			out, err := jrt.CallToolExecuteWithJSCtx(ctx, exHandle, ToolCallIDFromContext(ctx), params, signalArg, jsCtx)
+			if ctx != nil && errors.Is(err, context.Canceled) {
+				return nil, errors.New("Operation aborted") // the built-in tools' wording
+			}
+			return out, err
 		}
 	} else {
 		ex.Free()

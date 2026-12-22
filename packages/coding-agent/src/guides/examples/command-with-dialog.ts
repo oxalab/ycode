@@ -1,5 +1,5 @@
 // A slash command (/pick-color red green blue) that asks the user to choose.
-// Command handlers may be async: nothing uses their return value.
+// Dialogs return promises, so the handler is async.
 export default function (pi: any) {
   pi.registerCommand("pick-color", {
     description: "Pick a color from a list",

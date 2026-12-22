@@ -45,7 +45,7 @@ func decodeSessionEntry(raw json.RawMessage) (*compaction.SessionEntry, error) {
 	if probe.Type != string(compaction.EntryTypeMessage) || len(probe.Message) == 0 {
 		return nil, fmt.Errorf("session entry: cannot decode type %q", probe.Type)
 	}
-	msg, err := decodeSessionMessage(probe.Message)
+	msg, err := decodeMessage(probe.Message, false)
 	if err != nil {
 		return nil, err
 	}
@@ -53,9 +53,10 @@ func decodeSessionEntry(raw json.RawMessage) (*compaction.SessionEntry, error) {
 	return entry, nil
 }
 
-// decodeSessionMessage decodes a persisted message object into its concrete
-// llm.Message (or core message) type.
-func decodeSessionMessage(raw json.RawMessage) (llm.Message, error) {
+// decodeMessage decodes a message object into its concrete llm.Message (or core
+// message) type. strict is for messages that come from an extension: content we
+// cannot represent is then an error the author sees, instead of being skipped.
+func decodeMessage(raw json.RawMessage, strict bool) (llm.Message, error) {
 	var probe struct {
 		Role string `json:"role"`
 	}
@@ -63,50 +64,62 @@ func decodeSessionMessage(raw json.RawMessage) (llm.Message, error) {
 		return nil, err
 	}
 
+	switch probe.Role {
 	// Tagged llm message shapes (role is serialized on disk).
-	switch llm.Role(probe.Role) {
-	case llm.RoleUser:
+	case string(llm.RoleUser):
 		var shadow struct {
 			llm.UserMessage
-			Content []json.RawMessage `json:"content"`
+			Content json.RawMessage `json:"content"`
 		}
 		if err := json.Unmarshal(raw, &shadow); err != nil {
 			return nil, err
 		}
-		blocks, err := decodeContentBlocks(shadow.Content)
+		blocks, err := decodeContent(shadow.Content, strict)
 		if err != nil {
 			return nil, err
 		}
 		shadow.UserMessage.Content = blocks
 		return shadow.UserMessage, nil
-	case llm.RoleAssistant:
+	case string(llm.RoleAssistant):
 		var shadow struct {
 			llm.AssistantMessage
-			Content []json.RawMessage `json:"content"`
+			Content json.RawMessage `json:"content"`
 		}
 		if err := json.Unmarshal(raw, &shadow); err != nil {
 			return nil, err
 		}
-		blocks, err := decodeContentBlocks(shadow.Content)
+		blocks, err := decodeContent(shadow.Content, strict)
 		if err != nil {
 			return nil, err
 		}
 		shadow.AssistantMessage.Content = blocks
 		return shadow.AssistantMessage, nil
-	case llm.RoleTool:
+	case string(llm.RoleTool), "toolResult": // pi's name for the role
 		var shadow struct {
 			llm.ToolResultMessage[any]
-			Content []json.RawMessage `json:"content"`
+			Content json.RawMessage `json:"content"`
 		}
 		if err := json.Unmarshal(raw, &shadow); err != nil {
 			return nil, err
 		}
-		blocks, err := decodeContentBlocks(shadow.Content)
+		blocks, err := decodeContent(shadow.Content, strict)
 		if err != nil {
 			return nil, err
 		}
+		shadow.ToolResultMessage.Role = llm.RoleTool
 		shadow.ToolResultMessage.Content = blocks
 		return shadow.ToolResultMessage, nil
+
+	// The core messages as extensions see them (JSValue). encoding/json matches
+	// keys regardless of case, so the camelCase keys fill the untagged fields.
+	case BashExecutionMessage{}.Role():
+		return decodeAs[BashExecutionMessage](raw)
+	case CustomMessage{}.Role():
+		return decodeCustomMessage(raw, strict)
+	case BranchSummaryMessage{}.Role():
+		return decodeAs[BranchSummaryMessage](raw)
+	case CompactionSummaryMessage{}.Role():
+		return decodeAs[CompactionSummaryMessage](raw)
 	}
 
 	// Roleless legacy shapes: the core message structs (BashExecutionMessage
@@ -118,37 +131,77 @@ func decodeSessionMessage(raw json.RawMessage) (llm.Message, error) {
 	}
 	switch {
 	case hasKey(keys, "Command"):
-		var m BashExecutionMessage
-		if err := json.Unmarshal(raw, &m); err != nil {
-			return nil, err
-		}
-		return m, nil
+		return decodeAs[BashExecutionMessage](raw)
 	case hasKey(keys, "CustomType"):
-		var m CustomMessage
-		if err := json.Unmarshal(raw, &m); err != nil {
-			return nil, err
-		}
-		return m, nil
+		return decodeCustomMessage(raw, strict)
 	case hasKey(keys, "FromID"):
-		var m BranchSummaryMessage
-		if err := json.Unmarshal(raw, &m); err != nil {
-			return nil, err
-		}
-		return m, nil
+		return decodeAs[BranchSummaryMessage](raw)
 	case hasKey(keys, "TokensBefore"):
-		var m CompactionSummaryMessage
-		if err := json.Unmarshal(raw, &m); err != nil {
-			return nil, err
-		}
-		return m, nil
+		return decodeAs[CompactionSummaryMessage](raw)
 	}
 	return nil, fmt.Errorf("session message: unknown shape (role=%q)", probe.Role)
 }
 
-// decodeContentBlocks decodes a persisted content array keyed on each block's
-// "type" discriminator. Unknown block types are skipped (forward-compatible
-// with content written by a newer binary) rather than failing the entry.
-func decodeContentBlocks(raw []json.RawMessage) ([]llm.ContentBlock, error) {
+func decodeAs[M llm.Message](raw json.RawMessage) (llm.Message, error) {
+	var m M
+	if err := json.Unmarshal(raw, &m); err != nil {
+		return nil, err
+	}
+	return m, nil
+}
+
+// decodeCustomMessage decodes a CustomMessage and gives block content its real
+// type: left as []any, ConvertToLlm would send the model an empty message.
+func decodeCustomMessage(raw json.RawMessage, strict bool) (CustomMessage, error) {
+	var m CustomMessage
+	if err := json.Unmarshal(raw, &m); err != nil {
+		return m, err
+	}
+	switch content := m.Content.(type) {
+	case string:
+	case []any:
+		b, err := json.Marshal(content)
+		if err != nil {
+			return m, err
+		}
+		blocks, err := decodeContent(b, strict)
+		if err == nil {
+			m.Content = blocks
+		} else if strict {
+			return m, err
+		}
+	default:
+		if strict {
+			return m, errNoContent
+		}
+	}
+	return m, nil
+}
+
+// decodeContent decodes message content: an array of blocks, or a string (pi's
+// shorthand for one text block).
+func decodeContent(raw json.RawMessage, strict bool) ([]llm.ContentBlock, error) {
+	var text *string
+	if json.Unmarshal(raw, &text) == nil && text != nil {
+		return []llm.ContentBlock{llm.TextContent{Type: "text", Text: *text}}, nil
+	}
+	var items []json.RawMessage
+	if len(raw) > 0 {
+		if err := json.Unmarshal(raw, &items); err != nil {
+			return nil, errNoContent
+		}
+	}
+	if items == nil && strict {
+		return nil, errNoContent
+	}
+	return decodeContentBlocks(items, strict)
+}
+
+// decodeContentBlocks decodes a content array keyed on each block's "type"
+// discriminator. Unknown block types are an error when strict; otherwise they
+// are skipped (forward-compatible with content written by a newer binary)
+// rather than failing the entry.
+func decodeContentBlocks(raw []json.RawMessage, strict bool) ([]llm.ContentBlock, error) {
 	blocks := make([]llm.ContentBlock, 0, len(raw))
 	for _, r := range raw {
 		var probe struct {
@@ -183,6 +236,10 @@ func decodeContentBlocks(raw []json.RawMessage) ([]llm.ContentBlock, error) {
 				return nil, err
 			}
 			blocks = append(blocks, b)
+		default:
+			if strict {
+				return nil, fmt.Errorf("unknown content block type %q", probe.Type)
+			}
 		}
 	}
 	return blocks, nil

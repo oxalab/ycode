@@ -179,16 +179,27 @@ func TestExampleCommandWithDialog(t *testing.T) {
 func TestExamplePermissionGate(t *testing.T) {
 	res, ctx, _ := load(t, 0, filepath.Join(ensure(t), "examples", "permission-gate.ts"))
 	handler := res.Extensions[0].Handlers["tool_call"][0]
-	for command, blocked := range map[string]bool{
+	allow, asked := false, 0
+	ctx["ui"].(*extensions.ExtensionUIContext).Confirm = func(string, string, int) (bool, error) {
+		asked++
+		return allow, nil
+	}
+	for command, dangerous := range map[string]bool{
 		"rm -rf build": true, "git push origin main --force": true, "ls -la": false, "git push": false,
 	} {
-		out, err := handler(map[string]any{"type": "tool_call", "toolName": "bash", "args": map[string]any{"command": command}}, ctx)
-		if err != nil {
-			t.Fatal(err)
-		}
-		m, _ := out.(map[string]any)
-		if got := m["block"] == true; got != blocked {
-			t.Errorf("%q blocked = %v, want %v (%#v)", command, got, blocked, out)
+		for _, allow = range []bool{false, true} {
+			asked = 0
+			out, err := handler(map[string]any{"type": "tool_call", "toolName": "bash", "input": map[string]any{"command": command}}, ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			m, _ := out.(map[string]any)
+			if got, want := m["block"] == true, dangerous && !allow; got != want {
+				t.Errorf("%q, allow=%v: blocked = %v, want %v (%#v)", command, allow, got, want, out)
+			}
+			if (asked == 1) != dangerous {
+				t.Errorf("%q: asked %d times", command, asked)
+			}
 		}
 	}
 }

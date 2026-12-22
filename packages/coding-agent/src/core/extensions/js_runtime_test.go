@@ -5,6 +5,7 @@ package extensions
 // registered JS handler back from Go.
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"testing"
@@ -236,7 +237,7 @@ func TestCallToolExecuteWithJSCtxFlatArgs(t *testing.T) {
 	jsCtx := j.Context().NewObject()
 	setPropertyNoLeak(jsCtx, "cwd", j.Context().NewString("/proj"))
 
-	res, err := j.CallToolExecuteWithJSCtx(h, "call-9", map[string]any{"x": 42}, map[string]any{"aborted": false}, jsCtx)
+	res, err := j.CallToolExecuteWithJSCtx(context.Background(), h, "call-9", map[string]any{"x": 42}, map[string]any{"aborted": false}, jsCtx)
 	if err != nil {
 		t.Fatalf("CallToolExecuteWithJSCtx: %v", err)
 	}
@@ -281,7 +282,7 @@ func TestCallCommandHandlerWithJSCtxArgs(t *testing.T) {
 	jsCtx := j.Context().NewObject()
 	setPropertyNoLeak(jsCtx, "cwd", j.Context().NewString("/proj"))
 
-	if err := j.CallCommandHandlerWithJSCtx(h, "do-thing", jsCtx); err != nil {
+	if err := j.CallCommandHandlerWithJSCtx(h, "do-thing", jsCtx, nil); err != nil {
 		t.Fatalf("CallCommandHandlerWithJSCtx: %v", err)
 	}
 	args := j.capturedArgs(t)
@@ -311,7 +312,7 @@ func TestCallShortcutHandlerSingleCtxArg(t *testing.T) {
 	jsCtx := j.Context().NewObject()
 	setPropertyNoLeak(jsCtx, "isIdle", j.Context().NewBool(true))
 
-	if err := j.CallShortcutHandler(h, jsCtx); err != nil {
+	if err := j.CallShortcutHandler(h, jsCtx, nil); err != nil {
 		t.Fatalf("CallShortcutHandler: %v", err)
 	}
 	args := j.capturedArgs(t)

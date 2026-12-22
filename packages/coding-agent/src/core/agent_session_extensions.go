@@ -29,33 +29,38 @@ import (
 // emitExtensionEvent translates core agent events into extension events.
 // Mirrors TS: _emitExtensionEvent() lines 635-705
 func (s *AgentSession) emitExtensionEvent(event sdk.AgentEvent) {
-	if s.extensionRunner == nil {
+	runner := s.extensionRunner
+	if runner == nil {
 		return
 	}
+	// Events queued before a session was replaced can still arrive after it.
+	runner.IgnoreStale(func() { s.emitExtensionEventTo(runner, event) })
+}
 
+func (s *AgentSession) emitExtensionEventTo(runner *extensions.ExtensionRunner, event sdk.AgentEvent) {
 	ctx := context.Background()
 
 	switch e := event.(type) {
 	case sdk.EventAgentStart:
 		s.turnIndex = 0
-		s.extensionRunner.Emit(ctx, map[string]any{
+		runner.Emit(ctx, map[string]any{
 			"type": "agent_start",
 		})
 
 	case sdk.EventAgentEnd:
-		s.extensionRunner.Emit(ctx, map[string]any{
+		runner.Emit(ctx, map[string]any{
 			"type":     "agent_end",
 			"messages": e.Messages,
 		})
 
 	case sdk.EventTurnStart:
-		s.extensionRunner.Emit(ctx, map[string]any{
+		runner.Emit(ctx, map[string]any{
 			"type":      "turn_start",
 			"turnIndex": s.turnIndex,
 		})
 
 	case sdk.EventTurnEnd:
-		s.extensionRunner.Emit(ctx, map[string]any{
+		runner.Emit(ctx, map[string]any{
 			"type":      "turn_end",
 			"turnIndex": s.turnIndex,
 			"message":   e.Message,
@@ -63,29 +68,22 @@ func (s *AgentSession) emitExtensionEvent(event sdk.AgentEvent) {
 		s.turnIndex++
 
 	case sdk.EventMessageStart:
-		s.extensionRunner.Emit(ctx, map[string]any{
+		runner.Emit(ctx, map[string]any{
 			"type":    "message_start",
 			"message": e.Message,
 		})
 
 	case sdk.EventMessageUpdate:
-		s.extensionRunner.Emit(ctx, map[string]any{
+		runner.Emit(ctx, map[string]any{
 			"type":    "message_update",
 			"message": e.Message,
 		})
 
-	case sdk.EventMessageEnd:
-		extEvent := &extensions.MessageEndEvent{
-			Type:    "message_end",
-			Message: e.Message,
-		}
-		replacement, _ := s.extensionRunner.EmitMessageEnd(ctx, extEvent)
-		if replacement != nil {
-			s.replaceMessageInPlace(e.Message, replacement)
-		}
+	// message_end is not here: its handlers may replace the message, so they
+	// run before the event exists (see replaceFinishedMessage).
 
 	case sdk.EventToolExecutionStart:
-		s.extensionRunner.Emit(ctx, map[string]any{
+		runner.Emit(ctx, map[string]any{
 			"type":       "tool_execution_start",
 			"toolCallId": e.ToolCallID,
 			"toolName":   e.ToolName,
@@ -93,7 +91,7 @@ func (s *AgentSession) emitExtensionEvent(event sdk.AgentEvent) {
 		})
 
 	case sdk.EventToolExecutionUpdate:
-		s.extensionRunner.Emit(ctx, map[string]any{
+		runner.Emit(ctx, map[string]any{
 			"type":          "tool_execution_update",
 			"toolCallId":    e.ToolCallID,
 			"toolName":      e.ToolName,
@@ -102,25 +100,13 @@ func (s *AgentSession) emitExtensionEvent(event sdk.AgentEvent) {
 		})
 
 	case sdk.EventToolExecutionEnd:
-		s.extensionRunner.Emit(ctx, map[string]any{
+		runner.Emit(ctx, map[string]any{
 			"type":       "tool_execution_end",
 			"toolCallId": e.ToolCallID,
 			"toolName":   e.ToolName,
 			"result":     e.Result,
 			"isError":    e.IsError,
 		})
-	}
-}
-
-// replaceMessageInPlace replaces a message in the agent state.
-func (s *AgentSession) replaceMessageInPlace(original, replacement any) {
-	messages := s.Agent.Messages()
-	for i, msg := range messages {
-		if msg == original {
-			messages[i] = replacement.(sdk.AgentMessage)
-			s.Agent.SetMessages(messages)
-			return
-		}
 	}
 }
 
@@ -547,6 +533,11 @@ func (s *AgentSession) buildRuntime(activeToolNames []string, flagValues map[str
 	// Read through s.extensionRunner so session rebuilds stay late-bound.
 	if extResult != nil {
 		if jr, ok := extResult.JSRuntime.(*extensions.JSRuntime); ok && jr != nil {
+			jr.SetErrorHandler(func(err extensions.ExtensionError) {
+				if s.extensionRunner != nil {
+					s.extensionRunner.EmitError(err)
+				}
+			})
 			jr.SetToolCtxProvider(func() map[string]any {
 				if s.extensionRunner == nil {
 					return nil
@@ -637,8 +628,8 @@ KEYNOTES:
  4. buildRuntime creates the ExtensionRunner. The TS version instantiates it with
     session-manager and model-registry. This depends on Phase 12 runtime setup.
 
- 5. emitMessageEnd returns a replacement message — handled by the extension runner's
-    EmitMessageEnd method which may transform the message.
+ 5. message_end handlers may return a replacement message — see
+    replaceFinishedMessage, which runs them before the event is emitted.
 
  6. makeMapSetOfKeys replaces TS `new Set(this._toolRegistry.keys())`.
     dedupeStrings replaces TS `[...new Set(nextActiveToolNames)]`.

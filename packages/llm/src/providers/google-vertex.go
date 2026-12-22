@@ -617,6 +617,7 @@ func vertexOptionsFromStreamOptions(base src.StreamOptions, g *GoogleOptions) *G
 		Thinking:    g.Thinking,
 		Headers:     g.Headers,
 		Context:     base.Context,
+		OnPayload:   adaptOnPayload(base.OnPayload),
 	}
 }
 

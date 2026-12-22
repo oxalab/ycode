@@ -50,11 +50,30 @@ func jsonMarshal(v any) ([]byte, error) { return json.Marshal(v) }
 // corrupts the WASM heap; verified by probe). Only free it yourself if you do
 // NOT pass it to the bridge.
 //
-// Threading: call sites do NOT hold jrt.mu (the four js_api.go bridges call
-// it before CallXxxWithJSCtx, which locks). Internal helpers that need the
-// runtime (actionShim) lock it themselves — do NOT call this under j.mu.
+// Threading: takes jrt.mu for the whole build, because every value it creates
+// is a WASM call and another goroutine may be running a timer, an abort
+// listener or a second handler. Do NOT call this under j.mu. The runner's
+// getters are Go code that may take other locks, so they run before it.
 func BuildJSContext(jrt *JSRuntime, runnerCtx map[string]any) (*qjs.Value, error) {
-	ctx := jrt.Context()
+	var contextUsage any
+	if getCU, ok := runnerCtx["getContextUsage"].(func() any); ok {
+		contextUsage = getCU()
+	}
+	getSP, hasSP := runnerCtx["getSystemPrompt"].(func() string)
+	systemPrompt := ""
+	if hasSP {
+		systemPrompt = getSP()
+	}
+
+	jrt.mu.Lock()
+	defer jrt.mu.Unlock()
+	if jrt.rt == nil {
+		return nil, errJSRuntimeClosed
+	}
+	if jrt.poisoned {
+		return nil, errPoisonedRuntime
+	}
+	ctx := jrt.ctx
 	obj := ctx.NewObject()
 
 	// --- Data fields (direct copies) ---
@@ -80,7 +99,7 @@ func BuildJSContext(jrt *JSRuntime, runnerCtx map[string]any) (*qjs.Value, error
 	// `aborted` getter answering ctx.Err() at every read, plus
 	// addEventListener/removeEventListener backed by the Go abort watcher.
 	if sig, ok := runnerCtx["signal"].(context.Context); ok && sig != nil {
-		if sigObj := jrt.buildJSSignal(sig); sigObj != nil {
+		if sigObj := jrt.buildJSSignalLocked(sig); sigObj != nil {
 			setPropertyNoLeak(obj, "signal", sigObj) // consumes the ref — no Free
 		}
 	}
@@ -93,15 +112,13 @@ func BuildJSContext(jrt *JSRuntime, runnerCtx map[string]any) (*qjs.Value, error
 	}
 
 	// --- Method-shaped wrappers (read-only getters) ---
-	if getCU, ok := runnerCtx["getContextUsage"].(func() any); ok {
-		if cu := getCU(); cu != nil {
-			if v, err := goToJSValue(ctx, cu); err == nil {
-				setPropertyNoLeak(obj, "contextUsage", v)
-			}
+	if contextUsage != nil {
+		if v, err := goToJSValue(ctx, contextUsage); err == nil {
+			setPropertyNoLeak(obj, "contextUsage", v)
 		}
 	}
-	if getSP, ok := runnerCtx["getSystemPrompt"].(func() string); ok {
-		setPropertyNoLeak(obj, "systemPrompt", ctx.NewString(getSP()))
+	if hasSP {
+		setPropertyNoLeak(obj, "systemPrompt", ctx.NewString(systemPrompt))
 	}
 
 	// --- ui (the ExtensionUIContext) ---
@@ -144,18 +161,22 @@ func BuildJSContext(jrt *JSRuntime, runnerCtx map[string]any) (*qjs.Value, error
 // buildJSSignal returns a fresh JS value implementing the live AbortSignal
 // facade for sig via the __piMakeSignal(id) factory (F4). The returned value
 // holds one reference — the caller consumes it via SetPropertyStr (the
-// story-42 ownership contract) and must NOT free it. Locks j.mu internally;
-// BuildJSContext's call sites do not hold it (the actionShim pattern).
+// story-42 ownership contract) and must NOT free it. Locks j.mu;
+// buildJSSignalLocked is the form for callers that already hold it.
 // The Go-side abort state is registered (or reused — the ctx.signal and
 // tool-execute arg-3 facades share it for the same run ctx) BEFORE the eval,
 // so the facade's getter and addEventListener can resolve it by id.
 func (j *JSRuntime) buildJSSignal(sig context.Context) *qjs.Value {
-	state := j.signalStateFor(sig)
 	j.mu.Lock()
 	defer j.mu.Unlock()
+	return j.buildJSSignalLocked(sig)
+}
+
+func (j *JSRuntime) buildJSSignalLocked(sig context.Context) *qjs.Value {
 	if j.rt == nil || j.poisoned {
 		return nil
 	}
+	state := j.signalStateFor(sig)
 	var v *qjs.Value
 	_ = j.safeCall(func() error {
 		var err error
@@ -221,6 +242,11 @@ func BuildReplacedSessionContext(jrt *JSRuntime, rc *ReplacedSessionContext) (*q
 		return nil, err
 	}
 	if rc != nil {
+		jrt.mu.Lock()
+		defer jrt.mu.Unlock()
+		if jrt.rt == nil || jrt.poisoned {
+			return nil, errPoisonedRuntime
+		}
 		setSingleArgFireAndForget(jrt.Context(), obj, "sendMessage", "__pi_ff_sendMessage", func(arg string) {
 			if rc.SendMessage != nil {
 				_ = rc.SendMessage(arg) //nolint:errcheck — fire-and-forget; failures surface via session events

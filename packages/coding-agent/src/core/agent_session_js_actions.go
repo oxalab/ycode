@@ -35,6 +35,8 @@ func executeJSAction(s *AgentSession, jrt *extensions.JSRuntime, name string, pa
 		// TS agent.waitForIdle() — resolves when the in-flight run finishes;
 		// blocking here parks only the dispatcher (j.mu stays free, so the
 		// run's own end-of-run event emissions proceed).
+		// Messages the command just sent start their turn in the background.
+		jrt.WaitForSends()
 		s.Agent.WaitForIdle()
 		return nil, nil
 
@@ -124,5 +126,5 @@ func invokeWithSessionCallback(jrt *extensions.JSRuntime, withSessionID int64, r
 		return fmt.Errorf("build replaced-session ctx: %w", err)
 	}
 	// CallShortcutHandler consumes jsCtx — no SafeFree (story-42 ownership).
-	return jrt.CallShortcutHandler(withSessionID, jsCtx)
+	return jrt.CallShortcutHandler(withSessionID, jsCtx, jrt.ReportSessionCallbackError)
 }

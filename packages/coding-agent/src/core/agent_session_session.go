@@ -189,8 +189,12 @@ func (s *AgentSession) Reload() error {
 
 	// Reload settings and resources
 	s.SettingsManager.Reload()
+	oldRuntime := s.extensionJSRuntime()
 	if err := s.resourceLoader.Reload(); err != nil {
 		return err
+	}
+	if oldRuntime != nil && oldRuntime != s.extensionJSRuntime() {
+		oldRuntime.StopIntervals()
 	}
 
 	// Rebuild runtime with previous tool names

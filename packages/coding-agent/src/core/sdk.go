@@ -359,6 +359,19 @@ func CreateAgentSession(options CreateAgentSessionOptions) (*CreateAgentSessionR
 			streamOpts.Headers = headers
 		}
 
+		// before_provider_request handlers may replace the request payload.
+		if runner := extensionRunnerRef.Current; runner != nil && runner.HasHandlers("before_provider_request") {
+			streamOpts.OnPayload = func(payload any) any {
+				out := payload
+				runner.IgnoreStale(func() {
+					if replaced, err := runner.EmitBeforeProviderRequest(ctx, payload); err == nil {
+						out = replaced
+					}
+				})
+				return out
+			}
+		}
+
 		// Dispatch to the registered API provider
 		provider := llm.GetApiProvider(m.Api)
 		if provider == nil || provider.StreamSimple == nil {
@@ -375,17 +388,7 @@ func CreateAgentSession(options CreateAgentSessionOptions) (*CreateAgentSessionR
 		return provider.StreamSimple(ctx, m, chatCtx, &streamOpts)
 	}
 
-	// 11. Build onPayload hook — delegates to extension runner
-	onPayloadHook := func(payload []byte) {
-		runner := extensionRunnerRef.Current
-		if runner == nil || !runner.HasHandlers("before_provider_request") {
-			return
-		}
-		ctx := context.Background()
-		runner.EmitBeforeProviderRequest(ctx, payload)
-	}
-
-	// 12. Build onResponse hook — delegates to extension runner
+	// 11. Build onResponse hook — delegates to extension runner
 	onResponseHook := func(response *llm.StreamOptions) {
 		runner := extensionRunnerRef.Current
 		if runner == nil || !runner.HasHandlers("after_provider_response") {
@@ -398,10 +401,10 @@ func CreateAgentSession(options CreateAgentSessionOptions) (*CreateAgentSessionR
 		})
 	}
 
-	// 13. Build transformContext hook
+	// 12. Build transformContext hook
 	transformContextHook := func(messages []sdk.AgentMessage, signal context.Context) ([]sdk.AgentMessage, error) {
 		runner := extensionRunnerRef.Current
-		if runner == nil {
+		if runner == nil || !runner.HasHandlers("context") {
 			return messages, nil
 		}
 		anyMsgs := make([]any, len(messages))
@@ -412,16 +415,15 @@ func CreateAgentSession(options CreateAgentSessionOptions) (*CreateAgentSessionR
 		if err != nil || result == nil {
 			return messages, err
 		}
-		transformed := make([]sdk.AgentMessage, len(result))
-		for i, m := range result {
-			if am, ok := m.(sdk.AgentMessage); ok {
-				transformed[i] = am
-			}
+		transformed, err := messagesFromExtension(result)
+		if err != nil {
+			reportExtensionError(runner, "context", err)
+			return messages, nil
 		}
 		return transformed, nil
 	}
 
-	// 14. Create the Agent
+	// 13. Create the Agent
 	var modelForAgent llm.Model[llm.Api]
 	if model != nil {
 		modelForAgent = *model
@@ -437,7 +439,6 @@ func CreateAgentSession(options CreateAgentSessionOptions) (*CreateAgentSessionR
 		ConvertToLlm:     convertToLlmFn,
 		TransformContext:  transformContextHook,
 		StreamFn:         streamFn,
-		OnPayload:        onPayloadHook,
 		OnResponse:       onResponseHook,
 		SteeringMode:     sdk.QueueMode(settingsManager.GetSteeringMode()),
 		FollowUpMode:     sdk.QueueMode(settingsManager.GetFollowUpMode()),
@@ -447,7 +448,7 @@ func CreateAgentSession(options CreateAgentSessionOptions) (*CreateAgentSessionR
 		MaxRetryDelayMs:  settingsManager.GetProviderRetryMaxDelayMs(),
 	})
 
-	// 15. Restore messages for existing sessions
+	// 14. Restore messages for existing sessions
 	if hasExistingSession {
 		agent.SetMessages(existingSession.Messages)
 		if !hasThinkingEntry {
@@ -461,7 +462,7 @@ func CreateAgentSession(options CreateAgentSessionOptions) (*CreateAgentSessionR
 		sessionManager.AppendThinkingLevelChange(string(thinkingLevel))
 	}
 
-	// 16. Create AgentSession
+	// 15. Create AgentSession
 	session := NewAgentSession(AgentSessionConfig{
 		Agent:                agent,
 		SubscribeFunc:        agent.Subscribe,

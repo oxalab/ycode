@@ -1075,6 +1075,7 @@ func buildAnthropicSimpleOptions(model src.Model[src.Api], options *src.SimpleSt
 		APIKey:    apiKey,
 		MaxTokens: options.MaxTokens,
 		Headers:   options.Headers,
+		OnPayload: adaptOnPayload(options.OnPayload),
 	}
 
 	if options.Reasoning == "" {

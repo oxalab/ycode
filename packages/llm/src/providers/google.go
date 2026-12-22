@@ -678,6 +678,7 @@ func googleOptionsFromStreamOptions(base src.StreamOptions) *GoogleOptions {
 		Temperature: base.Temperature,
 		Headers:     base.Headers,
 		Context:     base.Context,
+		OnPayload:   adaptOnPayload(base.OnPayload),
 	}
 }
 
