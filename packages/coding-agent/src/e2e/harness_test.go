@@ -18,6 +18,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -433,10 +434,14 @@ func (p *rpcProc) extensionErrors() []map[string]any {
 	return out
 }
 
+// requestSeq numbers requests. A timestamp isn't unique: the Windows clock ticks
+// every ~0.5ms, and a repeated id matches the earlier response in history.
+var requestSeq atomic.Int64
+
 // request sends an RPC command and waits for its response.
 func (p *rpcProc) request(t *testing.T, cmdType string, fields map[string]any, timeout time.Duration) map[string]any {
 	t.Helper()
-	id := fmt.Sprintf("req-%s-%d", cmdType, time.Now().UnixNano())
+	id := fmt.Sprintf("req-%s-%d", cmdType, requestSeq.Add(1))
 	cmd := map[string]any{"id": id, "type": cmdType}
 	for k, v := range fields {
 		cmd[k] = v
